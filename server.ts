@@ -364,12 +364,13 @@ async function startServer() {
     }
   });
 
-  // Helper: Extend video clip duration to match tour script and narration (at least 30 seconds)
+  // Helper: Extend or trim video clip duration to match tour script and narration
   async function extendVideoBufferToDuration(
     videoBuffer: Buffer,
     targetDurationSec: number = 30,
     audioBase64?: string,
-    narrationStartOffset: number = 0
+    narrationStartOffset: number = 0,
+    allowShortDuration: boolean = false
   ): Promise<Buffer> {
     const sessionDir = path.join(os.tmpdir(), `fit-duration-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     fs.mkdirSync(sessionDir, { recursive: true });
@@ -393,11 +394,13 @@ async function startServer() {
         }
       }
 
-      let minTarget = Math.max(30, Number(targetDurationSec) || 30);
+      let minTarget = allowShortDuration
+        ? Math.max(1, Number(targetDurationSec) || 1)
+        : Math.max(30, Number(targetDurationSec) || 30);
       const delayMs = Math.max(0, Math.round(Number(narrationStartOffset || 0) * 1000));
 
-      // If audio is provided, probe audio duration to ensure video is at least as long as audio + delay
-      if (audioPath) {
+      // If audio is provided and not explicitly trimmed short, probe audio duration to ensure video fits audio + delay
+      if (audioPath && !allowShortDuration) {
         try {
           const { stdout } = await execAsync(`ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${audioPath}"`);
           const probed = parseFloat(stdout.trim());
@@ -419,12 +422,12 @@ async function startServer() {
         }
       } catch {}
 
-      // If video is already long enough and no audio needs to be muxed, return original
-      if (rawDuration >= minTarget && !audioPath) {
+      // If video is already exact target length and no audio needs to be muxed, return original
+      if (!audioPath && (allowShortDuration ? Math.abs(rawDuration - minTarget) < 0.15 : rawDuration >= minTarget)) {
         return videoBuffer;
       }
 
-      console.log(`[Video Extender] Extending ${rawDuration.toFixed(1)}s video to fit tour script (${minTarget}s) with audio: ${Boolean(audioPath)} delay: ${delayMs}ms`);
+      console.log(`[Video Extender] Fitting ${rawDuration.toFixed(1)}s video to ${minTarget}s (trimmed=${allowShortDuration}) with audio: ${Boolean(audioPath)} delay: ${delayMs}ms`);
 
       let cmd = '';
       if (audioPath) {
@@ -476,13 +479,17 @@ async function startServer() {
         return res.status(400).json({ error: "Video generation is not completed yet" });
       }
 
-      const desiredDuration = Math.max(30, Number(targetDuration) || 30);
+      const hasExplicitTrim = Boolean(req.body.allowShortDuration) || (req.body.trimEnd !== undefined && Number(req.body.trimEnd) > 0);
+      const desiredDuration = hasExplicitTrim
+        ? Math.max(1, Number(req.body.trimEnd || targetDuration) || 1)
+        : Math.max(30, Number(targetDuration) || 30);
+      const reqOffset = Math.max(0, Number(req.body.narrationStartOffset) || 0);
 
       // 1. Check if raw videoBytes were returned in response
       const videoObj = updated.response?.generatedVideos?.[0]?.video;
       if (videoObj?.videoBytes) {
         const rawBuffer = Buffer.from(videoObj.videoBytes, "base64");
-        const finalBuffer = await extendVideoBufferToDuration(rawBuffer, desiredDuration, audioBase64);
+        const finalBuffer = await extendVideoBufferToDuration(rawBuffer, desiredDuration, audioBase64, reqOffset, hasExplicitTrim);
         res.setHeader("Content-Type", "video/mp4");
         res.setHeader("Content-Disposition", "inline; filename=scene.mp4");
         return res.send(finalBuffer);
@@ -558,7 +565,7 @@ async function startServer() {
       const arrayBuffer = await videoRes.arrayBuffer();
       const rawBuffer = Buffer.from(arrayBuffer);
       const narrationStartOffset = Math.max(0, Number(req.body.narrationStartOffset) || 0);
-      const finalBuffer = await extendVideoBufferToDuration(rawBuffer, desiredDuration, audioBase64, narrationStartOffset);
+      const finalBuffer = await extendVideoBufferToDuration(rawBuffer, desiredDuration, audioBase64, narrationStartOffset, hasExplicitTrim);
       res.send(finalBuffer);
     } catch (err: any) {
       console.error("Error in /api/video-download:", err);
@@ -871,7 +878,7 @@ async function startServer() {
       }
     }
 
-    // Parse per-scene durations if provided (guaranteed at least 30s)
+    // Parse per-scene durations if provided (supports trimmed durations down to 1s)
     let durationsConfig: number[] = [];
     if (req.body.durations) {
       try {
@@ -879,9 +886,42 @@ async function startServer() {
           ? JSON.parse(req.body.durations)
           : req.body.durations;
         if (Array.isArray(parsed)) {
-          durationsConfig = parsed.map(n => Math.max(30, Number(n) || 30));
+          durationsConfig = parsed.map(n => {
+            const num = Number(n);
+            return Number.isFinite(num) && num > 0 ? Math.max(1, Math.round(num * 100) / 100) : 30;
+          });
         }
       } catch (e) {}
+    }
+
+    // Parse per-scene explicit end trim timestamps (seconds) so trailing dead space is cleanly cut
+    let trimEndsConfig: Record<string, number> = {};
+    if (req.body.trimEnds) {
+      try {
+        const parsed = typeof req.body.trimEnds === 'string'
+          ? JSON.parse(req.body.trimEnds)
+          : req.body.trimEnds;
+        if (Array.isArray(parsed)) {
+          parsed.forEach((val, idx) => {
+            const num = Number(val);
+            if (Number.isFinite(num) && num > 0) {
+              const clamped = Math.max(1, Math.round(num * 100) / 100);
+              trimEndsConfig[idx.toString()] = clamped;
+              trimEndsConfig[`scene-${idx + 1}`] = clamped;
+              trimEndsConfig[(idx + 1).toString()] = clamped;
+            }
+          });
+        } else if (typeof parsed === 'object' && parsed !== null) {
+          Object.entries(parsed).forEach(([k, v]) => {
+            const num = Number(v);
+            if (Number.isFinite(num) && num > 0) {
+              trimEndsConfig[k] = Math.max(1, Math.round(num * 100) / 100);
+            }
+          });
+        }
+      } catch (e) {
+        console.warn("[Stitch Engine] Could not parse trimEnds:", e);
+      }
     }
 
     // Parse per-scene narrator start offsets (seconds delay before speech starts)
@@ -907,7 +947,7 @@ async function startServer() {
     }
 
     try {
-      console.log(`[Stitch Engine] Received ${clips.length} clips and ${audios.length} synchronized audios in ${sessionDir}. Voiceover config:`, voiceoverConfig, "Start offsets:", startOffsetsConfig);
+      console.log(`[Stitch Engine] Received ${clips.length} clips and ${audios.length} synchronized audios in ${sessionDir}. Voiceover config:`, voiceoverConfig, "Start offsets:", startOffsetsConfig, "Trim ends:", trimEndsConfig);
       const normalizedFiles: string[] = [];
 
       for (let i = 0; i < clips.length; i++) {
@@ -949,11 +989,25 @@ async function startServer() {
           narrationOffsetSec = Math.max(0, Number(startOffsetsConfig[i.toString()]) || 0);
         }
 
-        const sceneTargetDuration = Math.max(30, durationsConfig[i] || 30);
+        // Resolve exact scene end duration (honoring user end-trim to eliminate trailing dead space)
+        let explicitTrimEnd: number | undefined = undefined;
+        if (trimEndsConfig[targetSceneNum] !== undefined) {
+          explicitTrimEnd = trimEndsConfig[targetSceneNum];
+        } else if (trimEndsConfig[`scene-${targetSceneNum}`] !== undefined) {
+          explicitTrimEnd = trimEndsConfig[`scene-${targetSceneNum}`];
+        } else if (trimEndsConfig[i.toString()] !== undefined) {
+          explicitTrimEnd = trimEndsConfig[i.toString()];
+        }
+
+        const sceneTargetDuration = explicitTrimEnd && explicitTrimEnd > 0
+          ? Math.max(1, explicitTrimEnd)
+          : (durationsConfig[i] && durationsConfig[i] > 0 ? Math.max(1, durationsConfig[i]) : 30);
+
         const delayMs = Math.round(narrationOffsetSec * 1000);
+        const fadeOutStart = Math.max(0, Number((sceneTargetDuration - 0.06).toFixed(2)));
         const audioFilter = delayMs > 0
-          ? `adelay=delays=${delayMs}:all=1,apad=whole_dur=${sceneTargetDuration}`
-          : `apad=whole_dur=${sceneTargetDuration}`;
+          ? `adelay=delays=${delayMs}:all=1,apad=whole_dur=${sceneTargetDuration},atrim=0:${sceneTargetDuration},afade=t=out:st=${fadeOutStart}:d=0.06`
+          : `apad=whole_dur=${sceneTargetDuration},atrim=0:${sceneTargetDuration},afade=t=out:st=${fadeOutStart}:d=0.06`;
 
         const matchingAudio = audios.find(a => {
           const aMatch = a.originalname.match(/scene-(\d+)/i);
@@ -973,7 +1027,7 @@ async function startServer() {
             console.warn(`[Stitch Engine] Warning copying audio for scene ${i}:`, aErr);
           }
         } else if (!isVoiceoverEnabledForScene) {
-          console.log(`[Stitch Engine] Scene ${targetSceneNum}: User opted NOT to use narrator voice. Outputting with clean silent audio (min ${sceneTargetDuration}s).`);
+          console.log(`[Stitch Engine] Scene ${targetSceneNum}: User opted NOT to use narrator voice. Outputting with clean silent audio (${sceneTargetDuration}s).`);
         }
 
         let normalizedSuccessfully = false;
@@ -981,10 +1035,9 @@ async function startServer() {
         // Case A: Input is a static image or screenshot - convert to MP4 loop animation with matched audio or silence
         if (mediaInfo.isImage) {
           try {
-            console.log(`[Stitch Engine] Clip ${i} detected as image (${mediaInfo.ext}), generating loop animation (min ${sceneTargetDuration}s)`);
+            console.log(`[Stitch Engine] Clip ${i} detected as image (${mediaInfo.ext}), generating loop animation (${sceneTargetDuration}s)`);
             let imgCmd = '';
             if (effectiveAudioPath && isVoiceoverEnabledForScene) {
-              // Ensure audio duration matches or pads to sceneTargetDuration (at least 30s) with configured start delay
               imgCmd = `ffmpeg -y -loop 1 -i "${effectiveInput}" -i "${effectiveAudioPath}" -filter_complex "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v];[1:a]${audioFilter}[a]" -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -ar 44100 -ac 2 -b:a 192k -t ${sceneTargetDuration} "${normPath}"`;
             } else {
               imgCmd = `ffmpeg -y -loop 1 -t ${sceneTargetDuration} -i "${effectiveInput}" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -b:a 192k -t ${sceneTargetDuration} -map 0:v:0 -map 1:a:0 "${normPath}"`;
@@ -1017,22 +1070,23 @@ async function startServer() {
             }
           }
 
-          // Primary normalization attempt with error tolerance & loop extension
+          // Primary normalization attempt with error tolerance & exact trim/loop duration
           try {
             let normCmd = '';
             if (effectiveAudioPath && isVoiceoverEnabledForScene) {
-              // Mux explicit matched narration voiceover with configured start delay, looped smoothly to at least 30s
+              // Mux explicit matched narration voiceover with configured start delay, cut strictly at sceneTargetDuration
               normCmd = `ffmpeg -y -err_detect ignore_err -stream_loop -1 -i "${effectiveInput}" -i "${effectiveAudioPath}" -filter_complex "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v];[1:a]${audioFilter}[a]" -map "[v]" -map "[a]" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -ar 44100 -ac 2 -b:a 192k -t ${sceneTargetDuration} "${normPath}"`;
             } else if (!isVoiceoverEnabledForScene) {
-              // User explicitly chose NO narrator voice for this scene: replace any audio with silent audio track (min 30s)
+              // User explicitly chose NO narrator voice for this scene: replace any audio with silent audio track, cut at sceneTargetDuration
               normCmd = `ffmpeg -y -err_detect ignore_err -stream_loop -1 -i "${effectiveInput}" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -t ${sceneTargetDuration} -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -b:a 192k -map 0:v:0 -map 1:a:0 "${normPath}"`;
             } else if (hasInternalAudio && clipDuration >= sceneTargetDuration) {
-              normCmd = `ffmpeg -y -err_detect ignore_err -i "${effectiveInput}" -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -ar 44100 -ac 2 -b:a 192k "${normPath}"`;
+              // Trim both video and internal audio cleanly at sceneTargetDuration with micro fade-out
+              normCmd = `ffmpeg -y -err_detect ignore_err -i "${effectiveInput}" -t ${sceneTargetDuration} -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -af "atrim=0:${sceneTargetDuration},afade=t=out:st=${fadeOutStart}:d=0.06" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -ar 44100 -ac 2 -b:a 192k "${normPath}"`;
             } else if (hasInternalAudio && clipDuration < sceneTargetDuration) {
               // Video has internal audio but is shorter than target: loop to target duration
-              normCmd = `ffmpeg -y -err_detect ignore_err -stream_loop -1 -i "${effectiveInput}" -t ${sceneTargetDuration} -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -ar 44100 -ac 2 -b:a 192k "${normPath}"`;
+              normCmd = `ffmpeg -y -err_detect ignore_err -stream_loop -1 -i "${effectiveInput}" -t ${sceneTargetDuration} -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -af "atrim=0:${sceneTargetDuration},afade=t=out:st=${fadeOutStart}:d=0.06" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -ar 44100 -ac 2 -b:a 192k "${normPath}"`;
             } else {
-              // No audio, loop video to at least 30s with silence track
+              // No audio, loop/trim video to exact sceneTargetDuration with silence track
               normCmd = `ffmpeg -y -err_detect ignore_err -stream_loop -1 -i "${effectiveInput}" -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -t ${sceneTargetDuration} -vf "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30" -c:v libx264 -preset ultrafast -crf 22 -pix_fmt yuv420p -c:a aac -b:a 192k -map 0:v:0 -map 1:a:0 "${normPath}"`;
             }
             await execAsync(normCmd);

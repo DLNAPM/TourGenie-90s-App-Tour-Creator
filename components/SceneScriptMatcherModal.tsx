@@ -21,10 +21,12 @@ import {
   ChevronUp,
   Clock,
   Layers,
-  Wand2
+  Wand2,
+  Scissors,
+  RotateCcw
 } from 'lucide-react';
-import { pcmBase64ToWavBlob } from '../services/screenStudioEngine';
-import { cleanNarrationText } from '../types';
+import { pcmBase64ToWavBlob, getAudioBase64Duration } from '../services/screenStudioEngine';
+import { cleanNarrationText, getEffectiveSceneDuration } from '../types';
 
 export interface SceneMatchItem {
   id: string;
@@ -43,6 +45,8 @@ export interface SceneMatchItem {
   useVoiceover?: boolean;
   // Choice where narrator starts speaking per scene (seconds)
   narrationStartOffset?: number;
+  // Choice where scene video ends (seconds) to trim trailing dead space
+  trimEnd?: number;
 }
 
 interface SceneScriptMatcherModalProps {
@@ -75,21 +79,67 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
   const [showBulkPaste, setShowBulkPaste] = useState<boolean>(false);
   const [bulkScriptText, setBulkScriptText] = useState<string>('');
   const [previewVideoIdx, setPreviewVideoIdx] = useState<number | null>(null);
+  const [videoCurrentTimes, setVideoCurrentTimes] = useState<Record<number, number>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const videoRefs = useRef<Record<number, HTMLVideoElement | null>>({});
+
+  const round1 = (n: number) => Math.round(n * 10) / 10;
+
+  // Accurate spoken duration: uses actual synthesized audio length if available, else ~2.5 words/sec
+  const getSpeechDuration = (item: SceneMatchItem): number => {
+    if (!item.narration || !item.narration.trim()) return 0;
+    const exactAudioDur = getAudioBase64Duration(item.audioUrl);
+    if (exactAudioDur && exactAudioDur > 0) {
+      return round1(exactAudioDur);
+    }
+    const wordCount = item.narration.trim().split(/\s+/).filter(Boolean).length;
+    return round1(Math.max(1, wordCount / 2.5));
+  };
+
+  const getSpeechEnd = (item: SceneMatchItem): number => {
+    if (item.useVoiceover === false || !item.narration?.trim()) return 0;
+    return round1((item.narrationStartOffset || 0) + getSpeechDuration(item));
+  };
+
+  const getSourceDuration = (item: SceneMatchItem): number => {
+    return round1(Math.max(1, Number(item.duration) || 30));
+  };
+
+  const getEffectiveEnd = (item: SceneMatchItem): number => {
+    return getEffectiveSceneDuration(getSourceDuration(item), item.trimEnd);
+  };
+
+  const formatDurationSummary = (totalSec: number): string => {
+    const rounded = Math.max(0, round1(totalSec));
+    const mins = Math.floor(rounded / 60);
+    const secs = round1(rounded - mins * 60);
+    if (mins > 0) {
+      return `${mins}m ${secs.toFixed(1)}s`;
+    }
+    return `${secs.toFixed(1)}s`;
+  };
 
   // Initialize or reset internal state when modal opens or initialScenes change
   useEffect(() => {
     if (isOpen && initialScenes) {
-      setItems(initialScenes.map(s => ({ 
-        ...s, 
-        narration: cleanNarrationText(s.narration),
-        duration: Math.max(30, s.duration || 30),
-        useVoiceover: s.useVoiceover !== false,
-        narrationStartOffset: Math.max(0, Number(s.narrationStartOffset) || 0),
-        isAudioDirty: !s.audioUrl 
-      })));
+      setItems(initialScenes.map(s => {
+        const srcDur = Math.max(1, Number(s.duration) || 30);
+        const validTrim = s.trimEnd !== undefined && Number(s.trimEnd) > 0 && Number(s.trimEnd) < srcDur
+          ? round1(Math.max(1, Number(s.trimEnd)))
+          : undefined;
+        return { 
+          ...s, 
+          narration: cleanNarrationText(s.narration),
+          duration: srcDur,
+          useVoiceover: s.useVoiceover !== false,
+          narrationStartOffset: Math.max(0, Number(s.narrationStartOffset) || 0),
+          trimEnd: validTrim,
+          isAudioDirty: !s.audioUrl 
+        };
+      }));
+      setVideoCurrentTimes({});
       setErrorMessage(null);
     }
   }, [isOpen, initialScenes]);
@@ -103,16 +153,91 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
   };
 
   const handleOffsetChange = (idx: number, offsetSec: number) => {
-    const clamped = Math.max(0, Math.min(25, Number(offsetSec) || 0));
-    setItems(prev => prev.map((item, i) => i === idx ? { ...item, narrationStartOffset: Math.round(clamped * 10) / 10 } : item));
+    setItems(prev => prev.map((item, i) => {
+      if (i !== idx) return item;
+      const srcDur = getSourceDuration(item);
+      const maxOffset = Math.max(0, Math.min(25, round1(srcDur - 2)));
+      const clamped = round1(Math.max(0, Math.min(maxOffset, Number(offsetSec) || 0)));
+      // Keep trimEnd at least 1s past narrationStartOffset if trimEnd is set
+      let nextTrimEnd = item.trimEnd;
+      if (nextTrimEnd !== undefined && nextTrimEnd < clamped + 1) {
+        nextTrimEnd = Math.min(srcDur, round1(clamped + 1));
+      }
+      return { ...item, narrationStartOffset: clamped, trimEnd: nextTrimEnd };
+    }));
   };
 
   const setAllOffsets = (offsetSec: number) => {
-    const clamped = Math.max(0, Math.min(25, Number(offsetSec) || 0));
-    setItems(prev => prev.map(item => ({ ...item, narrationStartOffset: Math.round(clamped * 10) / 10 })));
+    const clamped = round1(Math.max(0, Math.min(25, Number(offsetSec) || 0)));
+    setItems(prev => prev.map(item => {
+      const srcDur = getSourceDuration(item);
+      const safeOffset = Math.min(clamped, Math.max(0, round1(srcDur - 2)));
+      let nextTrimEnd = item.trimEnd;
+      if (nextTrimEnd !== undefined && nextTrimEnd < safeOffset + 1) {
+        nextTrimEnd = Math.min(srcDur, round1(safeOffset + 1));
+      }
+      return { ...item, narrationStartOffset: safeOffset, trimEnd: nextTrimEnd };
+    }));
+  };
+
+  const handleTrimEndChange = (idx: number, newTrimEnd: number | undefined) => {
+    setItems(prev => prev.map((item, i) => {
+      if (i !== idx) return item;
+      const srcDur = getSourceDuration(item);
+      if (newTrimEnd === undefined || !Number.isFinite(newTrimEnd) || newTrimEnd >= srcDur - 0.05) {
+        return { ...item, trimEnd: undefined };
+      }
+      const minEnd = Math.min(srcDur, Math.max(1, round1((item.narrationStartOffset || 0) + 1)));
+      const clamped = round1(Math.max(minEnd, Math.min(srcDur, newTrimEnd)));
+      return { ...item, trimEnd: clamped >= srcDur - 0.05 ? undefined : clamped };
+    }));
+  };
+
+  const snapSceneToSpeechEnd = (idx: number, paddingSec = 0.2) => {
+    const item = items[idx];
+    if (!item) return;
+    const srcDur = getSourceDuration(item);
+    const speechEnd = getSpeechEnd(item);
+    if (speechEnd <= 0) return;
+    const targetEnd = round1(Math.min(srcDur, Math.max(1.5, speechEnd + paddingSec)));
+    handleTrimEndChange(idx, targetEnd >= srcDur - 0.05 ? undefined : targetEnd);
+  };
+
+  const trimAllToSpeechEnd = (paddingSec = 0.2) => {
+    setItems(prev => prev.map(item => {
+      const srcDur = getSourceDuration(item);
+      const speechEnd = getSpeechEnd(item);
+      if (speechEnd <= 0) return item;
+      const targetEnd = round1(Math.min(srcDur, Math.max(1.5, speechEnd + paddingSec)));
+      return {
+        ...item,
+        trimEnd: targetEnd >= srcDur - 0.05 ? undefined : targetEnd
+      };
+    }));
+  };
+
+  const resetAllTrims = () => {
+    setItems(prev => prev.map(item => ({ ...item, trimEnd: undefined })));
+  };
+
+  const handlePreviewTrimEnd = (idx: number) => {
+    const video = videoRefs.current[idx];
+    const item = items[idx];
+    if (!video || !item) return;
+    setPreviewVideoIdx(idx);
+    const effEnd = getEffectiveEnd(item);
+    const seekTo = Math.max(0, round1(effEnd - 3));
+    try {
+      video.currentTime = seekTo;
+      video.play().catch(() => {});
+    } catch {}
   };
 
   const activeVoiceoverCount = items.filter(it => it.useVoiceover !== false).length;
+  const trimmedScenesCount = items.filter(it => it.trimEnd !== undefined && it.trimEnd < getSourceDuration(it) - 0.05).length;
+  const totalSourceDuration = items.reduce((sum, it) => sum + getSourceDuration(it), 0);
+  const totalEffectiveDuration = items.reduce((sum, it) => sum + getEffectiveEnd(it), 0);
+  const totalTrimmedSaved = Math.max(0, round1(totalSourceDuration - totalEffectiveDuration));
 
   // Clean up audio playback on unmount or close
   useEffect(() => {
@@ -318,10 +443,10 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
     setShowBulkPaste(false);
   };
 
-  // Estimated spoken duration (~2.5 words/sec), min 30s per scene
+  // Helper for estimated speech duration (~2.5 words/sec) without artificial 30s floor
   const estimateDuration = (text: string) => {
-    const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0;
-    return Math.max(30, Math.ceil(wordCount / 2.5));
+    const wordCount = text.trim() ? text.trim().split(/\s+/).filter(Boolean).length : 0;
+    return wordCount > 0 ? round1(Math.max(1, wordCount / 2.5)) : 0;
   };
 
   return (
@@ -422,81 +547,88 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
           </div>
         )}
 
-        {/* Global Voiceover Chooser & Timing Bar before stitching */}
+        {/* Global Voiceover, Start Delay & End-Trim Timing Bar before stitching */}
         <div className="bg-slate-900/90 border-b border-slate-800 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex items-center gap-2.5">
-            <Volume2 className="w-4 h-4 text-emerald-400" />
-            <span className="font-bold text-slate-200">Narrator Voice for Master Video:</span>
-            <span className={`px-2.5 py-0.5 rounded-full font-bold text-[11px] ${
-              activeVoiceoverCount === items.length
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                : activeVoiceoverCount === 0
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                : 'bg-indigo-500/20 text-indigo-300 border border-indigo-500/30'
-            }`}>
-              {activeVoiceoverCount} of {items.length} scenes active
+          <div className="flex flex-wrap items-center gap-2.5 text-slate-300">
+            <span className="font-semibold text-slate-200 flex items-center gap-1.5 whitespace-nowrap">
+              <Volume2 className="w-4 h-4 text-emerald-400" />
+              {activeVoiceoverCount} of {items.length} voices active
             </span>
-            <span className="text-[11px] text-slate-400 hidden sm:inline">
-              (Choose whether to use the narrator voice and where speech starts per scene)
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap">
+              Master: <strong className="text-white">{formatDurationSummary(totalEffectiveDuration)}</strong>
             </span>
+            {totalTrimmedSaved > 0 && (
+              <>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-rose-300 font-semibold whitespace-nowrap">
+                  -{formatDurationSummary(totalTrimmedSaved)} dead space trimmed
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 border-r border-slate-700/80 pr-2 mr-1">
-              <span className="text-[11px] text-slate-400 mr-1 flex items-center gap-1">
-                <Clock className="w-3 h-3 text-indigo-400" /> Set all start delays:
+            {/* Global Trim End Controls */}
+            <div className="flex items-center gap-1.5 border-r border-slate-700/80 pr-2.5">
+              <button
+                type="button"
+                onClick={() => trimAllToSpeechEnd(0.2)}
+                disabled={isStitching || activeVoiceoverCount === 0}
+                className="px-2.5 py-1 bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition whitespace-nowrap disabled:opacity-40"
+                title="Automatically trim the end of every narrated scene to 0.2s after speech finishes, eliminating dead space between transitions"
+              >
+                <Scissors className="w-3.5 h-3.5 text-rose-400" />
+                Trim All to Speech End
+              </button>
+              {trimmedScenesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={resetAllTrims}
+                  disabled={isStitching}
+                  className="px-2 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded-lg text-xs font-semibold flex items-center gap-1 transition whitespace-nowrap disabled:opacity-40"
+                  title="Restore all scenes to full untrimmed length"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Reset Trims
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 border-r border-slate-700/80 pr-2">
+              <span className="text-[11px] text-slate-400 mr-1 flex items-center gap-1 whitespace-nowrap">
+                <Clock className="w-3 h-3 text-indigo-400" /> Start delay:
               </span>
-              <button
-                type="button"
-                onClick={() => setAllOffsets(0)}
-                className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded text-[11px] font-semibold transition"
-                title="Narrator starts immediately on all scenes"
-              >
-                0s
-              </button>
-              <button
-                type="button"
-                onClick={() => setAllOffsets(1)}
-                className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded text-[11px] font-semibold transition"
-                title="1 second start delay on all scenes"
-              >
-                1.0s
-              </button>
-              <button
-                type="button"
-                onClick={() => setAllOffsets(2)}
-                className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded text-[11px] font-semibold transition"
-                title="2 seconds start delay on all scenes"
-              >
-                2.0s
-              </button>
-              <button
-                type="button"
-                onClick={() => setAllOffsets(3)}
-                className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded text-[11px] font-semibold transition"
-                title="3 seconds start delay on all scenes"
-              >
-                3.0s
-              </button>
+              {[0, 1, 2, 3].map(sec => (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => setAllOffsets(sec)}
+                  className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded text-[11px] font-mono tabular-nums font-semibold transition whitespace-nowrap"
+                  title={sec === 0 ? "Narrator starts immediately on all scenes" : `${sec}s start delay on all scenes`}
+                >
+                  {sec === 0 ? '0s' : `${sec}.0s`}
+                </button>
+              ))}
             </div>
 
             <button
               type="button"
               onClick={() => setAllVoiceovers(true)}
-              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition active:scale-95 whitespace-nowrap"
               title="Enable narrator voice on all scenes"
             >
               <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
-              Enable All Voices
+              All Voices On
             </button>
             <button
               type="button"
               onClick={() => setAllVoiceovers(false)}
-              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition active:scale-95"
+              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition active:scale-95 whitespace-nowrap"
               title="Mute narrator voice on all scenes (silent background audio)"
             >
               <VolumeX className="w-3.5 h-3.5 text-amber-400" />
-              Mute All Voices
+              Mute All
             </button>
           </div>
         </div>
@@ -549,6 +681,16 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
             const hasAudio = !!item.audioUrl;
             const isPlaying = playingAudioIdx === idx;
             const isGeneratingThisAudio = generatingAudioIdx === idx;
+            const sourceDur = getSourceDuration(item);
+            const effectiveEnd = getEffectiveEnd(item);
+            const isTrimmed = effectiveEnd < sourceDur - 0.05;
+            const trimmedOutSec = Math.max(0, round1(sourceDur - effectiveEnd));
+            const speechDur = getSpeechDuration(item);
+            const speechEnd = getSpeechEnd(item);
+            const startOffset = item.narrationStartOffset || 0;
+            const minTrimEnd = Math.min(sourceDur, Math.max(1, round1(startOffset + 1)));
+            const trailingDeadSpace = speechEnd > 0 ? Math.max(0, round1(effectiveEnd - speechEnd)) : 0;
+            const currentPlayhead = videoCurrentTimes[idx] ?? 0;
 
             return (
               <div 
@@ -561,8 +703,8 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
               >
                 <div className="flex flex-col lg:flex-row gap-5">
                   
-                  {/* Left Column: Scene Visual & Order Controls */}
-                  <div className="w-full lg:w-72 flex-shrink-0 space-y-3">
+                  {/* Left Column: Scene Visual, Order & Video Cut Preview Controls */}
+                  <div className="w-full lg:w-72 flex-shrink-0 space-y-2.5">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-black uppercase tracking-wider text-indigo-400 flex items-center gap-1.5">
                         <Film className="w-3.5 h-3.5" />
@@ -592,10 +734,33 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                     <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-700/60 shadow-inner group">
                       {isVideo ? (
                         <video 
+                          ref={(el) => { videoRefs.current[idx] = el; }}
                           src={item.previewUrl} 
                           className="w-full h-full object-contain" 
                           controls={previewVideoIdx === idx}
                           playsInline
+                          onLoadedMetadata={(e) => {
+                            const vidDur = e.currentTarget.duration;
+                            if (Number.isFinite(vidDur) && vidDur > 1) {
+                              const roundedDur = round1(vidDur);
+                              setItems(prev => prev.map((it, i) => {
+                                if (i !== idx) return it;
+                                if (Math.abs((it.duration || 30) - roundedDur) < 0.2) return it;
+                                const clampedTrim = it.trimEnd !== undefined
+                                  ? (it.trimEnd < roundedDur - 0.05 ? Math.max(1, it.trimEnd) : undefined)
+                                  : undefined;
+                                return { ...it, duration: roundedDur, trimEnd: clampedTrim };
+                              }));
+                            }
+                          }}
+                          onTimeUpdate={(e) => {
+                            const t = round1(e.currentTarget.currentTime);
+                            setVideoCurrentTimes(prev => prev[idx] === t ? prev : { ...prev, [idx]: t });
+                            if (!e.currentTarget.paused && e.currentTarget.currentTime >= effectiveEnd) {
+                              e.currentTarget.pause();
+                              e.currentTarget.currentTime = effectiveEnd;
+                            }
+                          }}
                         />
                       ) : (
                         <img 
@@ -605,9 +770,12 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                         />
                       )}
                       
-                      <div className="absolute top-2 left-2 bg-black/70 backdrop-blur-sm px-2 py-0.5 rounded text-[10px] font-bold text-white flex items-center gap-1">
+                      <div className="absolute top-2 left-2 bg-black/75 backdrop-blur-sm px-2 py-0.5 rounded text-[11px] font-mono tabular-nums font-bold text-white flex items-center gap-1.5">
                         <Clock className="w-3 h-3 text-indigo-400" />
-                        {Math.round(item.duration || 30)}s
+                        <span>{effectiveEnd.toFixed(1)}s</span>
+                        {isTrimmed && (
+                          <span className="text-rose-300 font-semibold">/ {sourceDur.toFixed(1)}s</span>
+                        )}
                       </div>
 
                       {isVideo && previewVideoIdx !== idx && (
@@ -620,6 +788,40 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                         </button>
                       )}
                     </div>
+
+                    {/* Video End-Trim Preview Actions */}
+                    {isVideo && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handlePreviewTrimEnd(idx)}
+                          disabled={isStitching}
+                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700/80 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center justify-center gap-1.5 transition whitespace-nowrap disabled:opacity-40"
+                          title="Play the final 3 seconds leading up to your trim cut point"
+                        >
+                          <Play className="w-3 h-3 text-indigo-400" />
+                          Preview Cut
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const vid = videoRefs.current[idx];
+                            const t = vid ? round1(vid.currentTime) : currentPlayhead;
+                            if (t >= minTrimEnd) {
+                              handleTrimEndChange(idx, t);
+                            }
+                          }}
+                          disabled={isStitching || currentPlayhead < minTrimEnd}
+                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[11px] font-semibold text-rose-200 flex items-center justify-center gap-1.5 transition whitespace-nowrap disabled:opacity-40"
+                          title={currentPlayhead < minTrimEnd ? `Play or scrub video past ${minTrimEnd.toFixed(1)}s to set cut here` : `Trim video end at current playhead (${currentPlayhead.toFixed(1)}s)`}
+                        >
+                          <Scissors className="w-3 h-3 text-rose-400" />
+                          <span className="font-mono tabular-nums">
+                            {currentPlayhead >= minTrimEnd ? `Cut ${currentPlayhead.toFixed(1)}s` : 'Cut Here'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {/* Right Column: Script Matching & Voiceover */}
@@ -698,8 +900,8 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                         }`}
                       />
                       <div className="flex items-center justify-between text-[11px] text-slate-400 px-1">
-                        <span>
-                          {item.narration.trim().split(/\s+/).filter(Boolean).length} words • ~{estimateDuration(item.narration)}s speech time
+                        <span className="font-mono tabular-nums">
+                          {item.narration.trim().split(/\s+/).filter(Boolean).length} words · {hasAudio ? `${speechDur.toFixed(1)}s actual audio` : `~${speechDur.toFixed(1)}s est. speech`}
                         </span>
                         {item.useVoiceover === false ? (
                           <span className="text-amber-400 font-semibold flex items-center gap-1">
@@ -719,107 +921,275 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                       </div>
                     </div>
 
-                    {/* Narrator Start Timing Controller per scene */}
-                    <div className="bg-slate-950/60 border border-slate-700/60 rounded-xl p-3 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Clock className="w-3.5 h-3.5 text-indigo-400" />
-                          <span className="text-xs font-bold text-slate-200">
-                            Where Narrator Starts Speaking:
-                          </span>
-                          <span className="px-2 py-0.5 rounded-md font-mono font-bold text-xs bg-indigo-950 text-indigo-300 border border-indigo-500/40">
-                            {(item.narrationStartOffset || 0) === 0 
-                              ? '0.0s (Immediately at scene start)' 
-                              : `Starts at ${(item.narrationStartOffset || 0).toFixed(1)}s into scene`}
-                          </span>
+                    {/* Unified Scene Timing & End-Trim Controller */}
+                    <div className="bg-slate-950/60 border border-slate-700/60 rounded-xl p-3.5 space-y-3">
+                      
+                      {/* Row 1: Narrator Start Offset */}
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <Clock className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                            <span className="font-semibold text-slate-200">Narrator Starts</span>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums font-semibold text-indigo-300">
+                              {startOffset === 0 ? '0.0s (Immediate)' : `+${startOffset.toFixed(1)}s`}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            {[0, 1, 2, 3, 5].filter(s => s <= Math.max(0, sourceDur - 2)).map((presetSec) => (
+                              <button
+                                key={presetSec}
+                                type="button"
+                                onClick={() => handleOffsetChange(idx, presetSec)}
+                                disabled={isStitching}
+                                className={`px-2 py-0.5 rounded text-[11px] font-mono tabular-nums font-semibold transition border whitespace-nowrap ${
+                                  startOffset === presetSec
+                                    ? 'bg-indigo-600 text-white border-indigo-500'
+                                    : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500 hover:bg-slate-800'
+                                }`}
+                              >
+                                {presetSec === 0 ? '0s' : `${presetSec}s`}
+                              </button>
+                            ))}
+                          </div>
                         </div>
 
-                        {/* Quick preset buttons */}
-                        <div className="flex items-center gap-1">
-                          <span className="text-[10px] text-slate-400 mr-0.5">Presets:</span>
-                          {[0, 1, 2, 3, 5].map((presetSec) => (
-                            <button
-                              key={presetSec}
-                              type="button"
-                              onClick={() => handleOffsetChange(idx, presetSec)}
-                              className={`px-2 py-0.5 rounded text-[11px] font-semibold transition border ${
-                                (item.narrationStartOffset || 0) === presetSec
-                                  ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm'
-                                  : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500 hover:bg-slate-800'
-                              }`}
-                            >
-                              {presetSec === 0 ? '0s' : `${presetSec}s`}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* Slider and direct input */}
-                      <div className="flex items-center gap-3">
-                        <span className="text-[11px] text-slate-400 font-mono w-6 text-right">0s</span>
-                        <input
-                          type="range"
-                          min="0"
-                          max={Math.min(25, Math.floor((item.duration || 30) - 5))}
-                          step="0.5"
-                          value={item.narrationStartOffset || 0}
-                          onChange={(e) => handleOffsetChange(idx, parseFloat(e.target.value))}
-                          disabled={isStitching}
-                          className="flex-1 accent-indigo-500 h-2 bg-slate-900 rounded-lg cursor-pointer border border-slate-700/80"
-                        />
-                        <span className="text-[11px] text-slate-400 font-mono w-7">
-                          {Math.min(25, Math.floor((item.duration || 30) - 5))}s
-                        </span>
-                        <div className="flex items-center gap-1 pl-1 border-l border-slate-800">
+                        <div className="flex items-center gap-3">
+                          <span className="text-[11px] text-slate-400 font-mono tabular-nums w-8 text-right">0.0s</span>
                           <input
-                            type="number"
+                            type="range"
                             min="0"
-                            max={Math.min(25, Math.floor((item.duration || 30) - 5))}
+                            max={Math.max(0, Math.min(25, round1(sourceDur - 2)))}
                             step="0.5"
-                            value={item.narrationStartOffset || 0}
-                            onChange={(e) => handleOffsetChange(idx, parseFloat(e.target.value) || 0)}
+                            value={startOffset}
+                            onChange={(e) => handleOffsetChange(idx, parseFloat(e.target.value))}
                             disabled={isStitching}
-                            className="w-14 px-1.5 py-0.5 bg-slate-900 border border-slate-700 rounded text-center text-xs font-mono font-bold text-indigo-300 outline-none focus:border-indigo-500"
+                            aria-label={`Scene ${idx + 1} narrator start delay`}
+                            className="flex-1 accent-indigo-500 h-2 bg-slate-900 rounded-lg cursor-pointer border border-slate-700/80"
                           />
-                          <span className="text-[10px] text-slate-400 font-semibold">sec</span>
+                          <div className="flex items-center gap-1 pl-1 border-l border-slate-800">
+                            <input
+                              type="number"
+                              min="0"
+                              max={Math.max(0, Math.min(25, round1(sourceDur - 2)))}
+                              step="0.5"
+                              value={startOffset}
+                              onChange={(e) => handleOffsetChange(idx, parseFloat(e.target.value) || 0)}
+                              disabled={isStitching}
+                              aria-label={`Scene ${idx + 1} narrator start delay seconds`}
+                              className="w-14 px-1.5 py-0.5 bg-slate-900 border border-slate-700 rounded text-center text-xs font-mono tabular-nums font-bold text-indigo-300 outline-none focus:border-indigo-500"
+                            />
+                            <span className="text-[10px] text-slate-400 font-semibold">s</span>
+                          </div>
                         </div>
                       </div>
 
-                      {/* Visual Timeline Bar */}
-                      <div className="space-y-1 pt-0.5">
-                        <div className="w-full h-5 rounded-md bg-slate-900 border border-slate-800 flex overflow-hidden text-[9px] font-bold">
-                          {/* Pre-speech delay section */}
-                          {(item.narrationStartOffset || 0) > 0 && (
-                            <div 
-                              style={{ width: `${Math.min(90, ((item.narrationStartOffset || 0) / (item.duration || 30)) * 100)}%` }}
-                              className="bg-amber-500/20 border-r border-amber-500/40 text-amber-300 flex items-center justify-center truncate px-1"
-                              title={`Silence / intro delay: ${(item.narrationStartOffset || 0).toFixed(1)}s`}
+                      {/* Row 2: Trim Video End (Eliminate Dead Space) */}
+                      <div className="pt-2.5 border-t border-slate-800/80 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <Scissors className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                            <span className="font-semibold text-slate-200">Trim Scene End</span>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums font-semibold text-white">
+                              {effectiveEnd.toFixed(1)}s <span className="text-slate-400 font-normal">/ {sourceDur.toFixed(1)}s</span>
+                            </span>
+                            {isTrimmed ? (
+                              <span className="font-mono tabular-nums text-[11px] font-semibold text-rose-300">
+                                (-{trimmedOutSec.toFixed(1)}s cut)
+                              </span>
+                            ) : trailingDeadSpace > 1.0 ? (
+                              <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-300">
+                                ({trailingDeadSpace.toFixed(1)}s dead space)
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex items-center gap-1">
+                            {speechEnd > 0 && speechEnd < sourceDur - 0.3 && (
+                              <button
+                                type="button"
+                                onClick={() => snapSceneToSpeechEnd(idx, 0.2)}
+                                disabled={isStitching}
+                                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition border flex items-center gap-1 whitespace-nowrap ${
+                                  trailingDeadSpace > 0.5
+                                    ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-500'
+                                    : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-500 hover:bg-slate-800'
+                                }`}
+                                title={`Trim scene end to ${Math.min(sourceDur, round1(speechEnd + 0.2)).toFixed(1)}s (0.2s after narrator finishes)`}
+                              >
+                                <Scissors className="w-3 h-3" />
+                                Snap to Speech End
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleTrimEndChange(idx, round1(effectiveEnd - 1))}
+                              disabled={isStitching || effectiveEnd <= minTrimEnd}
+                              className="px-2 py-0.5 rounded text-[11px] font-mono tabular-nums font-semibold bg-slate-900 text-slate-300 border border-slate-700 hover:border-slate-500 hover:bg-slate-800 transition disabled:opacity-35 whitespace-nowrap"
+                              title="Trim 1 second off the end"
                             >
-                              Intro Delay {(item.narrationStartOffset || 0).toFixed(1)}s
+                              -1s
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleTrimEndChange(idx, round1(effectiveEnd - 3))}
+                              disabled={isStitching || effectiveEnd <= minTrimEnd}
+                              className="px-2 py-0.5 rounded text-[11px] font-mono tabular-nums font-semibold bg-slate-900 text-slate-300 border border-slate-700 hover:border-slate-500 hover:bg-slate-800 transition disabled:opacity-35 whitespace-nowrap"
+                              title="Trim 3 seconds off the end"
+                            >
+                              -3s
+                            </button>
+                            {isTrimmed && (
+                              <button
+                                type="button"
+                                onClick={() => handleTrimEndChange(idx, undefined)}
+                                disabled={isStitching}
+                                className="px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition whitespace-nowrap"
+                                title="Reset to full untrimmed duration"
+                              >
+                                Full
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3">
+                          <span className="text-[11px] text-slate-400 font-mono tabular-nums w-8 text-right">
+                            {minTrimEnd.toFixed(1)}s
+                          </span>
+                          <input
+                            type="range"
+                            min={minTrimEnd}
+                            max={sourceDur}
+                            step="0.1"
+                            value={effectiveEnd}
+                            onChange={(e) => handleTrimEndChange(idx, parseFloat(e.target.value))}
+                            disabled={isStitching}
+                            aria-label={`Scene ${idx + 1} trim end timestamp`}
+                            className="flex-1 accent-rose-500 h-2 bg-slate-900 rounded-lg cursor-pointer border border-slate-700/80"
+                          />
+                          <div className="flex items-center gap-1 pl-1 border-l border-slate-800">
+                            <input
+                              type="number"
+                              min={minTrimEnd}
+                              max={sourceDur}
+                              step="0.1"
+                              value={effectiveEnd}
+                              onChange={(e) => {
+                                const val = parseFloat(e.target.value);
+                                if (!isNaN(val)) handleTrimEndChange(idx, val);
+                              }}
+                              disabled={isStitching}
+                              aria-label={`Scene ${idx + 1} trim end seconds`}
+                              className="w-14 px-1.5 py-0.5 bg-slate-900 border border-rose-500/40 rounded text-center text-xs font-mono tabular-nums font-bold text-rose-300 outline-none focus:border-rose-400"
+                            />
+                            <span className="text-[10px] text-slate-400 font-semibold">s</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Interactive Unified Visual Timeline Bar (click anywhere to set cut point) */}
+                      <div className="space-y-1 pt-0.5">
+                        <div
+                          role="slider"
+                          aria-label={`Scene ${idx + 1} interactive trim timeline`}
+                          aria-valuemin={minTrimEnd}
+                          aria-valuemax={sourceDur}
+                          aria-valuenow={effectiveEnd}
+                          tabIndex={0}
+                          onClick={(e) => {
+                            if (isStitching) return;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                            const clickedSec = round1(ratio * sourceDur);
+                            if (clickedSec >= minTrimEnd) {
+                              handleTrimEndChange(idx, clickedSec);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (isStitching) return;
+                            if (e.key === 'ArrowLeft') {
+                              e.preventDefault();
+                              handleTrimEndChange(idx, round1(effectiveEnd - 0.5));
+                            } else if (e.key === 'ArrowRight') {
+                              e.preventDefault();
+                              handleTrimEndChange(idx, round1(effectiveEnd + 0.5));
+                            }
+                          }}
+                          className="relative w-full h-6 rounded-md bg-slate-900 border border-slate-800 flex overflow-hidden text-[10px] font-semibold cursor-crosshair select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
+                          title="Click anywhere along the bar to set the exact end-trim cut point"
+                        >
+                          {/* 1. Pre-speech intro delay */}
+                          {startOffset > 0 && (
+                            <div 
+                              style={{ width: `${Math.min(100, (startOffset / sourceDur) * 100)}%` }}
+                              className="bg-amber-500/20 border-r border-amber-500/40 text-amber-300 flex items-center justify-center truncate px-1 font-mono tabular-nums"
+                              title={`Intro delay: ${startOffset.toFixed(1)}s`}
+                            >
+                              {startOffset >= 2 ? `Delay ${startOffset.toFixed(1)}s` : ''}
                             </div>
                           )}
-                          {/* Spoken Narration section */}
-                          <div 
-                            style={{ 
-                              width: `${Math.max(10, Math.min(
-                                100 - (((item.narrationStartOffset || 0) / (item.duration || 30)) * 100),
-                                (estimateDuration(item.narration) / (item.duration || 30)) * 100
-                              ))}%` 
-                            }}
-                            className={`${item.useVoiceover !== false ? 'bg-emerald-500/30 text-emerald-200 border-r border-emerald-500/40' : 'bg-slate-700/40 text-slate-400 border-r border-slate-600'} flex items-center justify-center truncate px-1`}
-                            title={`Spoken narration duration: ~${estimateDuration(item.narration)}s`}
-                          >
-                            {item.useVoiceover !== false ? `Speech (~${estimateDuration(item.narration)}s)` : 'Muted'}
-                          </div>
-                          {/* Ambient outro remainder */}
-                          <div className="flex-1 bg-slate-950 text-slate-500 flex items-center justify-center truncate px-1">
-                            Ambient Outro
-                          </div>
+
+                          {/* 2. Active spoken narration window (clipped at effectiveEnd) */}
+                          {speechEnd > startOffset && (
+                            <div 
+                              style={{ 
+                                width: `${Math.max(0, ((Math.min(effectiveEnd, speechEnd) - startOffset) / sourceDur) * 100)}%` 
+                              }}
+                              className={`${item.useVoiceover !== false ? 'bg-emerald-500/30 text-emerald-200 border-r border-emerald-500/40' : 'bg-slate-700/40 text-slate-400 border-r border-slate-600'} flex items-center justify-center truncate px-1 font-mono tabular-nums`}
+                              title={`Spoken narration: ${speechDur.toFixed(1)}s (ends at ${speechEnd.toFixed(1)}s)`}
+                            >
+                              {item.useVoiceover !== false ? `Speech (${speechDur.toFixed(1)}s)` : 'Muted'}
+                            </div>
+                          )}
+
+                          {/* 3. Remaining outro / dead space before cut point */}
+                          {effectiveEnd > Math.max(startOffset, speechEnd) && (
+                            <div
+                              style={{
+                                width: `${Math.max(0, ((effectiveEnd - Math.max(startOffset, speechEnd)) / sourceDur) * 100)}%`
+                              }}
+                              className={`${trailingDeadSpace > 1.5 ? 'bg-amber-950/40 text-amber-300/90' : 'bg-slate-900 text-slate-400'} flex items-center justify-center truncate px-1 font-mono tabular-nums`}
+                              title={trailingDeadSpace > 0 ? `Trailing outro / dead space: ${trailingDeadSpace.toFixed(1)}s` : 'Active visual'}
+                            >
+                              {trailingDeadSpace > 1.5 ? `Dead space ${trailingDeadSpace.toFixed(1)}s` : (effectiveEnd - Math.max(startOffset, speechEnd) >= 2 ? 'Outro' : '')}
+                            </div>
+                          )}
+
+                          {/* 4. Trimmed-out dead space region */}
+                          {isTrimmed && (
+                            <div
+                              style={{ width: `${Math.max(0, ((sourceDur - effectiveEnd) / sourceDur) * 100)}%` }}
+                              className="bg-rose-950/60 border-l-2 border-rose-400 text-rose-300 flex items-center justify-center truncate px-1 font-mono tabular-nums"
+                              title={`Trimmed out: ${effectiveEnd.toFixed(1)}s to ${sourceDur.toFixed(1)}s (-${trimmedOutSec.toFixed(1)}s removed)`}
+                            >
+                              {trimmedOutSec >= 2 ? `Trimmed -${trimmedOutSec.toFixed(1)}s` : ''}
+                            </div>
+                          )}
+
+                          {/* Live Video Playhead Indicator */}
+                          {isVideo && currentPlayhead > 0 && currentPlayhead <= sourceDur && (
+                            <div
+                              style={{ left: `${Math.min(100, (currentPlayhead / sourceDur) * 100)}%` }}
+                              className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)] pointer-events-none"
+                            />
+                          )}
                         </div>
-                        <div className="flex justify-between text-[10px] text-slate-400 font-mono px-0.5">
-                          <span>0:00 Scene Start</span>
-                          <span>Speech starts at: {(item.narrationStartOffset || 0).toFixed(1)}s</span>
-                          <span>{Math.round(item.duration || 30)}s Scene End</span>
+
+                        <div className="flex flex-wrap justify-between gap-2 text-[10px] text-slate-400 font-mono tabular-nums px-0.5">
+                          <span>0.0s Start</span>
+                          {speechEnd > 0 && (
+                            <span className="text-emerald-300/90">
+                              Speech ends: {speechEnd.toFixed(1)}s
+                            </span>
+                          )}
+                          <span className={isTrimmed ? 'text-rose-300 font-semibold' : 'text-slate-400'}>
+                            {isTrimmed
+                              ? `Cut at ${effectiveEnd.toFixed(1)}s (full ${sourceDur.toFixed(1)}s)`
+                              : `Full length ${sourceDur.toFixed(1)}s`}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -906,9 +1276,12 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
           <div className="text-xs text-slate-400 space-y-0.5">
             <p className="font-semibold text-slate-300 flex items-center gap-1.5">
               <Check className="w-4 h-4 text-emerald-400" />
-              100% Sequence & Voiceover Selection Guaranteed
+              Exact Sequence, Voiceover & End-Trim Applied
             </p>
-            <p>Master video will stitch scenes in the exact 1..{items.length} sequence with {activeVoiceoverCount} of {items.length} narrator voiceovers enabled.</p>
+            <p className="font-mono tabular-nums">
+              {items.length} scenes · {formatDurationSummary(totalEffectiveDuration)} master length
+              {totalTrimmedSaved > 0 ? ` (${formatDurationSummary(totalTrimmedSaved)} dead space removed)` : ''} · {activeVoiceoverCount}/{items.length} voices active
+            </p>
           </div>
 
           <div className="flex items-center gap-3 w-full sm:w-auto">

@@ -469,7 +469,10 @@ export async function saveUserSession(
         audioUrl: "", // Offloaded to subcollection / regenerated on the fly
         hasAudio: !!(c.audioUrl && c.audioUrl.length > 100),
         screenshotIndex: shotIndex,
-        status: c.status || "ready"
+        status: c.status || "ready",
+        useVoiceover: c.useVoiceover !== false,
+        narrationStartOffset: Math.max(0, Number(c.narrationStartOffset) || 0),
+        ...(c.trimEnd !== undefined && Number(c.trimEnd) > 0 ? { trimEnd: Number(c.trimEnd) } : {})
       };
     })
   );
@@ -496,7 +499,10 @@ export async function saveUserSession(
       audioUrl: "", // Offloaded to subcollection
       hasAudio: !!(s.audioUrl && s.audioUrl.length > 100),
       screenshotIndex: sceneShotIndex,
-      status: s.status || "completed"
+      status: s.status || "completed",
+      useVoiceover: s.useVoiceover !== false,
+      narrationStartOffset: Math.max(0, Number(s.narrationStartOffset) || 0),
+      ...(s.trimEnd !== undefined && Number(s.trimEnd) > 0 ? { trimEnd: Number(s.trimEnd) } : {})
     };
   });
 

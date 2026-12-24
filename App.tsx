@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { AppInput, Scene, GenerationState, EditorClip, EditorState, cleanNarrationText } from './types';
+import { AppInput, Scene, GenerationState, EditorClip, EditorState, cleanNarrationText, getEffectiveSceneDuration } from './types';
 import { TourService } from './services/geminiService';
 import { pcmBase64ToWavBlob, stitchClipsClientSide } from './services/screenStudioEngine';
 import { User, onAuthStateChanged } from 'firebase/auth';
@@ -132,12 +132,12 @@ export default function App() {
     }
   }, [currentUser]);
 
-  // Derived state for duration tracking
+  // Derived state for duration tracking (respecting any per-scene end trims)
   const totalDuration = useMemo(() => {
-    return editorState.clips.reduce((acc, clip) => acc + (clip.duration || 0), 0);
+    return editorState.clips.reduce((acc, clip) => acc + getEffectiveSceneDuration(clip.duration, clip.trimEnd), 0);
   }, [editorState.clips]);
 
-  const isDurationValid = totalDuration >= MIN_DURATION;
+  const isDurationValid = editorState.clips.length > 0 && (totalDuration >= MIN_DURATION || editorState.clips.some(c => c.trimEnd && c.trimEnd > 0));
   const secondsRemaining = Math.max(0, Math.ceil(MIN_DURATION - totalDuration));
 
   // Determine if we effectively have an API key available
@@ -200,7 +200,8 @@ export default function App() {
           audioUrl: c.audioUrl || matchingScene?.audioUrl || '',
           status: c.status || 'ready',
           useVoiceover: c.useVoiceover !== false,
-          narrationStartOffset: Math.max(0, c.narrationStartOffset ?? matchingScene?.narrationStartOffset ?? 0)
+          narrationStartOffset: Math.max(0, c.narrationStartOffset ?? matchingScene?.narrationStartOffset ?? 0),
+          trimEnd: c.trimEnd ?? matchingScene?.trimEnd
         };
       });
     } else if (state.scenes && state.scenes.length > 0) {
@@ -228,7 +229,8 @@ export default function App() {
           audioUrl: s.audioUrl || '',
           status: s.status === 'completed' ? 'ready' : (s.status || 'ready'),
           useVoiceover: s.useVoiceover !== false,
-          narrationStartOffset: Math.max(0, s.narrationStartOffset || 0)
+          narrationStartOffset: Math.max(0, s.narrationStartOffset || 0),
+          trimEnd: s.trimEnd
         };
       });
     } else if (input.screenshots && input.screenshots.length > 0) {
@@ -364,7 +366,8 @@ export default function App() {
           rawScreenshot: shot,
           audioUrl: c?.audioUrl || '',
           useVoiceover: c?.useVoiceover !== false,
-          narrationStartOffset: Math.max(0, Number(c?.narrationStartOffset) || 0)
+          narrationStartOffset: Math.max(0, Number(c?.narrationStartOffset) || 0),
+          trimEnd: c?.trimEnd !== undefined && Number(c.trimEnd) > 0 ? Number(c.trimEnd) : undefined
         };
       });
     } else if (session.scenes && session.scenes.length > 0) {
@@ -385,7 +388,8 @@ export default function App() {
           rawScreenshot: shot,
           audioUrl: s.audioUrl || '',
           useVoiceover: s.useVoiceover !== false,
-          narrationStartOffset: Math.max(0, Number(s?.narrationStartOffset) || 0)
+          narrationStartOffset: Math.max(0, Number(s?.narrationStartOffset) || 0),
+          trimEnd: s?.trimEnd !== undefined && Number(s.trimEnd) > 0 ? Number(s.trimEnd) : undefined
         };
       });
     }
@@ -420,7 +424,8 @@ export default function App() {
           status: (s.status as any) || 'completed',
           screenshotIndex: shotIndex,
           useVoiceover: s.useVoiceover !== false,
-          narrationStartOffset: Math.max(0, Number(s?.narrationStartOffset) || 0)
+          narrationStartOffset: Math.max(0, Number(s?.narrationStartOffset) || 0),
+          trimEnd: s?.trimEnd !== undefined && Number(s.trimEnd) > 0 ? Number(s.trimEnd) : undefined
         };
       });
     } else if (restoredClips.length > 0) {
@@ -436,7 +441,8 @@ export default function App() {
         status: 'completed',
         screenshotIndex: index,
         useVoiceover: c.useVoiceover !== false,
-        narrationStartOffset: Math.max(0, Number(c?.narrationStartOffset) || 0)
+        narrationStartOffset: Math.max(0, Number(c?.narrationStartOffset) || 0),
+        trimEnd: c.trimEnd
       }));
     }
 
@@ -674,7 +680,7 @@ export default function App() {
       id: item.id || `scene-clip-${idx}-${Date.now()}`,
       file: item.file,
       previewUrl: item.previewUrl,
-      duration: Math.max(30, item.duration || 30),
+      duration: Math.max(1, item.duration || 30),
       status: 'ready',
       narration: item.narration,
       audioUrl: item.audioUrl,
@@ -683,7 +689,8 @@ export default function App() {
       rawScreenshot: item.rawScreenshot,
       videoUrl: item.videoUrl || item.previewUrl,
       useVoiceover: item.useVoiceover !== false,
-      narrationStartOffset: Math.max(0, item.narrationStartOffset || 0)
+      narrationStartOffset: Math.max(0, item.narrationStartOffset || 0),
+      trimEnd: item.trimEnd && item.trimEnd > 0 ? item.trimEnd : undefined
     }));
 
     setEditorState(prev => ({
@@ -701,7 +708,7 @@ export default function App() {
       id: item.id || `scene-clip-${idx}-${Date.now()}`,
       file: item.file,
       previewUrl: item.previewUrl,
-      duration: Math.max(30, item.duration || 30),
+      duration: Math.max(1, item.duration || 30),
       status: 'ready',
       narration: item.narration,
       audioUrl: item.audioUrl,
@@ -710,7 +717,8 @@ export default function App() {
       rawScreenshot: item.rawScreenshot,
       videoUrl: item.videoUrl || item.previewUrl,
       useVoiceover: item.useVoiceover !== false,
-      narrationStartOffset: Math.max(0, item.narrationStartOffset || 0)
+      narrationStartOffset: Math.max(0, item.narrationStartOffset || 0),
+      trimEnd: item.trimEnd && item.trimEnd > 0 ? item.trimEnd : undefined
     }));
 
     setEditorState(prev => ({
@@ -730,7 +738,7 @@ export default function App() {
         id: clip.id,
         title: clip.title || `Scene ${idx + 1}`,
         previewUrl: clip.previewUrl,
-        duration: Math.max(30, clip.duration || 30),
+        duration: Math.max(1, clip.duration || 30),
         narration: cleanNarrationText(clip.narration || ''),
         audioUrl: clip.audioUrl,
         screenshotUrl: clip.screenshotUrl || clip.previewUrl,
@@ -738,7 +746,8 @@ export default function App() {
         file: clip.file,
         videoUrl: clip.videoUrl || clip.previewUrl,
         useVoiceover: clip.useVoiceover !== false,
-        narrationStartOffset: Math.max(0, clip.narrationStartOffset || 0)
+        narrationStartOffset: Math.max(0, clip.narrationStartOffset || 0),
+        trimEnd: clip.trimEnd
       }));
     }
     return state.scenes.map((scene, idx) => {
@@ -750,14 +759,15 @@ export default function App() {
         id: scene.id || `creator-scene-${idx}`,
         title: `Scene ${idx + 1}: ${scene.visualPrompt || scene.timestamp || ''}`,
         previewUrl: scene.videoUrl || screenshot || '',
-        duration: Math.max(30, scene.duration || 30),
+        duration: Math.max(1, scene.duration || 30),
         narration: cleanNarrationText(scene.narration || ''),
         audioUrl: scene.audioUrl,
         screenshotUrl: scene.screenshotUrl || scene.videoUrl,
         rawScreenshot: screenshot,
         videoUrl: scene.videoUrl,
         useVoiceover: scene.useVoiceover !== false,
-        narrationStartOffset: Math.max(0, scene.narrationStartOffset || 0)
+        narrationStartOffset: Math.max(0, scene.narrationStartOffset || 0),
+        trimEnd: scene.trimEnd
       };
     });
   }, [editorState.clips, state.scenes, input.screenshots]);
@@ -786,7 +796,8 @@ export default function App() {
         motionStyle,
         sceneIndex,
         duration: scene.duration,
-        narrationStartOffset: scene.narrationStartOffset || 0
+        narrationStartOffset: scene.narrationStartOffset || 0,
+        trimEnd: scene.trimEnd
       });
       updatedScenes[sceneIndex].videoUrl = videoUrl;
       updatedScenes[sceneIndex].status = 'completed';
@@ -803,7 +814,7 @@ export default function App() {
       ? options.customClips
       : editorState.clips;
 
-    if (!isDurationValid || clipsToRender.length === 0) return null;
+    if (clipsToRender.length === 0 || (!options?.customClips && !isDurationValid)) return null;
     setEditorState(prev => ({ ...prev, isRendering: true }));
     setRenderProgress(5);
     setRenderStage('Initializing Master Assembly Engine with Synchronized Audio...');
@@ -815,6 +826,7 @@ export default function App() {
       // Step 1: Collect video streams for all timeline scenes
       for (let i = 0; i < totalClips; i++) {
         const clip = clipsToRender[i];
+        const effectiveClipDur = getEffectiveSceneDuration(clip.duration, clip.trimEnd);
         setRenderStage(`Preparing Scene ${i + 1} of ${totalClips}...`);
         setRenderProgress(10 + Math.floor(((i + 1) / totalClips) * 25));
         
@@ -831,9 +843,9 @@ export default function App() {
             if (shot) {
               setRenderStage(`Generating Screen Studio animation for Scene ${i + 1}...`);
               videoUrl = await tourService.generateSceneVideo(
-                { id: clip.id, timestamp: '', visualPrompt: clip.title || '', narration: cleanNarrationText(clip.narration || ''), status: 'completed' },
+                { id: clip.id, timestamp: '', visualPrompt: clip.title || '', narration: cleanNarrationText(clip.narration || ''), status: 'completed', trimEnd: clip.trimEnd },
                 shot,
-                { duration: Math.max(30, clip.duration || 30), audioBase64: clip.audioUrl, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0 }
+                { duration: effectiveClipDur, audioBase64: clip.audioUrl, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0, trimEnd: clip.trimEnd }
               );
               clip.videoUrl = videoUrl;
               clip.previewUrl = videoUrl;
@@ -853,9 +865,9 @@ export default function App() {
               if (shot) {
                 setRenderStage(`Converting screenshot to HD video for Scene ${i + 1}...`);
                 videoUrl = await tourService.generateSceneVideo(
-                  { id: clip.id, timestamp: '', visualPrompt: clip.title || '', narration: cleanNarrationText(clip.narration || ''), status: 'completed' },
+                  { id: clip.id, timestamp: '', visualPrompt: clip.title || '', narration: cleanNarrationText(clip.narration || ''), status: 'completed', trimEnd: clip.trimEnd },
                   shot,
-                  { duration: Math.max(30, clip.duration || 30), audioBase64: clip.audioUrl, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0 }
+                  { duration: effectiveClipDur, audioBase64: clip.audioUrl, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0, trimEnd: clip.trimEnd }
                 );
                 clip.videoUrl = videoUrl;
                 clip.previewUrl = videoUrl;
@@ -899,13 +911,24 @@ export default function App() {
         const voiceoverMap: Record<string, boolean> = {};
         const durationsMap: number[] = [];
         const startOffsetsMap: Record<string, number> = {};
+        const trimEndsMap: Record<string, number> = {};
 
         clipsToRender.forEach((clip, idx) => {
           const shouldUseVoice = clip.useVoiceover !== false && editorState.includeVoiceover !== false;
           voiceoverMap[`scene-${idx + 1}`] = shouldUseVoice;
           voiceoverMap[`${idx + 1}`] = shouldUseVoice;
           voiceoverMap[idx.toString()] = shouldUseVoice;
-          durationsMap.push(Math.max(30, clip.duration || 30));
+
+          const effectiveDur = getEffectiveSceneDuration(clip.duration, clip.trimEnd);
+          durationsMap.push(effectiveDur);
+
+          if (clip.trimEnd !== undefined && clip.trimEnd > 0) {
+            const clampedTrim = effectiveDur;
+            trimEndsMap[`scene-${idx + 1}`] = clampedTrim;
+            trimEndsMap[`${idx + 1}`] = clampedTrim;
+            trimEndsMap[idx.toString()] = clampedTrim;
+          }
+
           const offset = Math.max(0, clip.narrationStartOffset || 0);
           startOffsetsMap[`scene-${idx + 1}`] = offset;
           startOffsetsMap[`${idx + 1}`] = offset;
@@ -924,6 +947,9 @@ export default function App() {
         formData.append('voiceoverConfig', JSON.stringify(voiceoverMap));
         formData.append('durations', JSON.stringify(durationsMap));
         formData.append('startOffsets', JSON.stringify(startOffsetsMap));
+        if (Object.keys(trimEndsMap).length > 0) {
+          formData.append('trimEnds', JSON.stringify(trimEndsMap));
+        }
 
         const title = editorState.youtubeMetadata?.title || 'TourGenie_Master_Tour';
         formData.append('title', title);
@@ -962,7 +988,7 @@ export default function App() {
             setRenderStage(stage);
             setRenderProgress(60 + Math.floor(pct * 0.35));
           },
-          clipsToRender.map(c => Math.max(30, c.duration || 30)),
+          clipsToRender.map(c => getEffectiveSceneDuration(c.duration, c.trimEnd)),
           voiceoverFlags
         );
       }

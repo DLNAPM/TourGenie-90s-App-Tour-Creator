@@ -19,6 +19,7 @@ export interface Scene {
   screenshotIndex?: number;
   useVoiceover?: boolean;
   narrationStartOffset?: number;
+  trimEnd?: number;
 }
 
 export interface GenerationState {
@@ -45,6 +46,7 @@ export interface EditorClip {
   videoUrl?: string;
   useVoiceover?: boolean;
   narrationStartOffset?: number;
+  trimEnd?: number;
 }
 
 export interface SavedProjectSession {
@@ -98,3 +100,16 @@ export function cleanNarrationText(t?: string | null): string {
   res = res.replace(/^[ \t\r\n]*Text:[ \t\r\n]*/i, "");
   return res.trim();
 }
+
+/**
+ * Returns the effective playback/export duration of a scene in seconds,
+ * respecting any user-defined end trim point while clamping safely.
+ */
+export function getEffectiveSceneDuration(duration?: number, trimEnd?: number): number {
+  const full = Math.max(1, Number(duration) || 30);
+  if (trimEnd !== undefined && trimEnd !== null && Number.isFinite(Number(trimEnd)) && Number(trimEnd) > 0) {
+    return Math.round(Math.max(1, Math.min(full, Number(trimEnd))) * 10) / 10;
+  }
+  return Math.round(full * 10) / 10;
+}
+

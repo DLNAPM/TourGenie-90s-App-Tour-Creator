@@ -15,6 +15,8 @@ export interface RenderOptions {
   width?: number;
   height?: number;
   narrationStartOffset?: number; // seconds delay before narrator starts speaking
+  trimEnd?: number; // explicit trimmed scene end in seconds
+  allowShortDuration?: boolean; // allow durations shorter than 30s when user trims end
 }
 
 /**
@@ -58,6 +60,68 @@ export function pcmBase64ToWavBlob(pcmBase64: string, sampleRate = 24000, numCha
   view.setUint32(40, totalDataLen, true);
 
   return new Blob([wavHeader, pcmBytes], { type: 'audio/wav' });
+}
+
+/**
+ * Computes exact duration (in seconds) of a base64-encoded WAV or raw 24kHz 16-bit mono PCM clip.
+ */
+export function getAudioBase64Duration(
+  audioBase64?: string,
+  fallbackSampleRate = 24000,
+  fallbackChannels = 1
+): number | null {
+  if (!audioBase64 || typeof audioBase64 !== 'string') return null;
+  try {
+    const clean = audioBase64.includes(',') ? audioBase64.split(',')[1] : audioBase64;
+    if (!clean || clean.length < 16) return null;
+    const binaryString = atob(clean);
+    const len = binaryString.length;
+    if (len < 44) return null;
+
+    // Check for RIFF WAV header
+    const isRiff =
+      binaryString.charCodeAt(0) === 0x52 &&
+      binaryString.charCodeAt(1) === 0x49 &&
+      binaryString.charCodeAt(2) === 0x46 &&
+      binaryString.charCodeAt(3) === 0x46;
+
+    if (isRiff) {
+      const bytes = new Uint8Array(Math.min(len, 1024));
+      for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+      const view = new DataView(bytes.buffer);
+      const byteRate = view.getUint32(28, true);
+      if (byteRate > 0) {
+        // Locate 'data' chunk
+        let offset = 12;
+        while (offset + 8 <= bytes.length) {
+          const id = view.getUint32(offset, false);
+          const chunkSize = view.getUint32(offset + 4, true);
+          if (id === 0x64617461) {
+            const actualDataLen = Math.min(chunkSize, len - (offset + 8));
+            const sec = actualDataLen / byteRate;
+            if (Number.isFinite(sec) && sec > 0) {
+              return Math.round(sec * 10) / 10;
+            }
+            break;
+          }
+          offset += 8 + chunkSize;
+        }
+        const fallbackSec = (len - 44) / byteRate;
+        if (Number.isFinite(fallbackSec) && fallbackSec > 0) {
+          return Math.round(fallbackSec * 10) / 10;
+        }
+      }
+    }
+
+    // Raw 16-bit PCM fallback
+    const byteRate = fallbackSampleRate * fallbackChannels * 2;
+    const sec = len / byteRate;
+    return Number.isFinite(sec) && sec > 0 ? Math.round(sec * 10) / 10 : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -136,14 +200,21 @@ export async function renderScreenshotToVideo(
     }
   }
 
-  // Determine duration: MUST be at least 30 seconds long per scene as requested
+  // Determine duration: honor explicit user end-trim (trimEnd / allowShortDuration), otherwise default min 30s
   const minSceneDuration = 30;
   const startOffsetSec = Math.max(0, options.narrationStartOffset || 0);
   const neededAudioDuration = audioDuration > 0 ? Math.ceil(audioDuration + startOffsetSec + 0.6) : 0;
-  const requestedDuration = options.duration 
-    ? Math.max(options.duration, neededAudioDuration, minSceneDuration) 
-    : Math.max(minSceneDuration, neededAudioDuration);
-  const duration = Math.max(minSceneDuration, requestedDuration);
+  let duration: number;
+  if (options.trimEnd && Number.isFinite(options.trimEnd) && options.trimEnd > 0) {
+    duration = Math.max(1, options.trimEnd);
+  } else if (options.allowShortDuration && options.duration && options.duration > 0) {
+    duration = Math.max(1, options.duration);
+  } else {
+    const requestedDuration = options.duration
+      ? Math.max(options.duration, neededAudioDuration, minSceneDuration)
+      : Math.max(minSceneDuration, neededAudioDuration);
+    duration = Math.max(minSceneDuration, requestedDuration);
+  }
 
   const totalFrames = Math.max(30, Math.floor(duration * fps));
 
@@ -233,7 +304,10 @@ export async function renderScreenshotToVideo(
     try {
       // Schedule audio start exactly at the requested offset seconds into scene
       const scheduleTime = audioContext.currentTime + startOffsetSec;
-      audioSourceNode.start(scheduleTime);
+      if (startOffsetSec < duration) {
+        audioSourceNode.start(scheduleTime);
+        audioSourceNode.stop(audioContext.currentTime + duration);
+      }
     } catch (e) {
       console.warn('Could not start audio node with offset:', e);
     }
@@ -664,7 +738,7 @@ export async function stitchClipsClientSide(
     }
     hiddenVideo.muted = !isVoiceoverActive;
 
-    const targetDurationMs = (durations && durations[i] ? Math.max(30, durations[i]) : 30) * 1000;
+    const targetDurationMs = (durations && durations[i] && durations[i] > 0 ? Math.max(1, durations[i]) : 30) * 1000;
 
     const isImage = url.startsWith('data:image') || /\.(png|jpe?g|webp|gif|bmp)(\?.*)?$/i.test(url);
     if (isImage) {
@@ -720,6 +794,7 @@ export async function stitchClipsClientSide(
         const elapsed = performance.now() - clipStartTime;
         if (elapsed >= targetDurationMs) {
           isEnded = true;
+          try { hiddenVideo.pause(); } catch {}
           cancelAnimationFrame(animFrameId);
           resolveClip();
           return;

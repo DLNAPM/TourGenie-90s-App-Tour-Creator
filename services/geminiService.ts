@@ -133,9 +133,14 @@ export class TourService {
       sceneIndex?: number;
       duration?: number;
       narrationStartOffset?: number;
+      trimEnd?: number;
     }
   ): Promise<string> {
-    const effectiveDuration = Math.max(30, options?.duration || scene.duration || 30);
+    const rawTrimEnd = options?.trimEnd ?? scene.trimEnd;
+    const hasExplicitTrim = rawTrimEnd !== undefined && rawTrimEnd !== null && Number(rawTrimEnd) > 0;
+    const effectiveDuration = hasExplicitTrim
+      ? Math.max(1, Number(rawTrimEnd))
+      : Math.max(30, options?.duration || scene.duration || 30);
     const effectiveStartOffset = Math.max(0, options?.narrationStartOffset ?? scene.narrationStartOffset ?? 0);
     const engineMode = options?.engineMode || (screenshot ? 'studio' : 'veo');
     const effectiveScreenshot = screenshot || createSceneFallbackCanvas(scene.visualPrompt || scene.timestamp || 'Product Tour', scene.narration);
@@ -151,7 +156,9 @@ export class TourService {
           narration: scene.narration,
           audioBase64: options?.audioBase64,
           motionStyle: options?.motionStyle || 'auto',
-          narrationStartOffset: effectiveStartOffset
+          narrationStartOffset: effectiveStartOffset,
+          trimEnd: hasExplicitTrim ? effectiveDuration : undefined,
+          allowShortDuration: hasExplicitTrim
         });
         if (videoUrl) {
           return videoUrl;
@@ -281,7 +288,9 @@ export class TourService {
         targetDuration: effectiveDuration,
         audioBase64: options?.audioBase64,
         narration: scene.narration,
-        narrationStartOffset: effectiveStartOffset
+        narrationStartOffset: effectiveStartOffset,
+        trimEnd: hasExplicitTrim ? effectiveDuration : undefined,
+        allowShortDuration: hasExplicitTrim
       })
     });
 
