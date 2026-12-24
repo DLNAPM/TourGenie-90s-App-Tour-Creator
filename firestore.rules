@@ -2,60 +2,201 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
     function isSignedIn() {
       return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
     }
 
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    function isSessionOwner() {
-      return isSignedIn() && resource.data.userId == request.auth.uid;
+    function isVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
     }
 
-    function isSharedWithUser() {
-      return isSignedIn() && (
-        (resource.data.sharedWithEmails != null && request.auth.token.email != null && request.auth.token.email in resource.data.sharedWithEmails) ||
-        (resource.data.sharedWithUids != null && request.auth.uid in resource.data.sharedWithUids)
-      );
+    function isSessionReadable(data) {
+      return data.isPublic == true
+        || (isSignedIn() && data.userId == request.auth.uid)
+        || (isSignedIn() && data.sharedWithUids is list && request.auth.uid in data.sharedWithUids)
+        || (isVerifiedEmail() && data.sharedWithEmails is list && request.auth.token.email.lower() in data.sharedWithEmails);
     }
 
-    function isPublicSession() {
-      return resource.data.isPublic == true;
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['userId', 'lastLoginAt'])
+        && data.keys().hasOnly(['userId', 'email', 'displayName', 'photoURL', 'isAnonymous', 'createdAt', 'lastLoginAt'])
+        && data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && data.lastLoginAt == request.time
+        && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 320))
+        && (!('displayName' in data) || data.displayName == null || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('photoURL' in data) || data.photoURL == null || (data.photoURL is string && data.photoURL.size() <= 2048))
+        && (!('isAnonymous' in data) || data.isAnonymous is bool)
+        && (!('createdAt' in data) || data.createdAt is timestamp);
     }
 
-    // User profiles
+    // Validation Blueprint: TourSession
+    function isValidSession(data, sessionId) {
+      return data.keys().hasAll(['id', 'userId', 'title', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'ownerEmail', 'ownerName', 'title', 'sessionName', 'projectName',
+          'appDescription', 'appUrl', 'script', 'clipsCount', 'totalDuration', 'isRendered',
+          'combinedVideoUrl', 'youtubeMetadata', 'sharedWithEmails', 'sharedWithUids',
+          'isPublic', 'clips', 'scenes', 'screenshots', 'createdAt', 'updatedAt'
+        ])
+        && data.id is string
+        && data.id == sessionId
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.updatedAt == request.time
+        && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 320))
+        && (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 120))
+        && (!('sessionName' in data) || (data.sessionName is string && data.sessionName.size() <= 200))
+        && (!('projectName' in data) || (data.projectName is string && data.projectName.size() <= 100))
+        && (!('appDescription' in data) || (data.appDescription is string && data.appDescription.size() <= 5000))
+        && (!('appUrl' in data) || (data.appUrl is string && data.appUrl.size() <= 2048))
+        && (!('script' in data) || (data.script is string && data.script.size() <= 50000))
+        && (!('clipsCount' in data) || (data.clipsCount is number && data.clipsCount >= 0 && data.clipsCount <= 200))
+        && (!('totalDuration' in data) || (data.totalDuration is number && data.totalDuration >= 0 && data.totalDuration <= 7200))
+        && (!('isRendered' in data) || data.isRendered is bool)
+        && (!('combinedVideoUrl' in data) || (data.combinedVideoUrl is string && data.combinedVideoUrl.size() <= 2048))
+        && (!('youtubeMetadata' in data) || data.youtubeMetadata == null || data.youtubeMetadata is map)
+        && (!('sharedWithEmails' in data) || (data.sharedWithEmails is list && data.sharedWithEmails.size() <= 50 && (data.sharedWithEmails.size() == 0 || data.sharedWithEmails[0] is string)))
+        && (!('sharedWithUids' in data) || (data.sharedWithUids is list && data.sharedWithUids.size() <= 50 && (data.sharedWithUids.size() == 0 || data.sharedWithUids[0] is string)))
+        && (!('isPublic' in data) || data.isPublic is bool)
+        && (!('clips' in data) || (data.clips is list && data.clips.size() <= 100))
+        && (!('scenes' in data) || (data.scenes is list && data.scenes.size() <= 100))
+        && (!('screenshots' in data) || (data.screenshots is list && data.screenshots.size() <= 100))
+        && (!('createdAt' in data) || data.createdAt is timestamp);
+    }
+
+    // Validation Blueprint: SessionAudioChunk
+    function isValidAudioChunk(data) {
+      return data.keys().hasAll(['clipId', 'updatedAt'])
+        && data.keys().hasOnly(['clipId', 'partIndex', 'totalParts', 'data', 'audioBase64', 'updatedAt'])
+        && data.clipId is string
+        && data.clipId.size() >= 1
+        && data.clipId.size() <= 128
+        && data.updatedAt == request.time
+        && (!('partIndex' in data) || (data.partIndex is number && data.partIndex >= 0 && data.partIndex <= 50))
+        && (!('totalParts' in data) || (data.totalParts is number && data.totalParts >= 1 && data.totalParts <= 50))
+        && (!('data' in data) || (data.data is string && data.data.size() <= 500000))
+        && (!('audioBase64' in data) || (data.audioBase64 is string && data.audioBase64.size() <= 500000));
+    }
+
+    // User private profiles (PII strictly isolated to owner)
     match /users/{userId} {
-      allow read, write: if isOwner(userId);
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow create: if isValidId(userId) && isOwner(userId) && isValidUserProfile(incoming(), userId);
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoURL', 'isAnonymous', 'lastLoginAt']);
+      allow delete: if isValidId(userId) && isOwner(userId);
 
+      // Legacy private sessions subcollection (owner only)
       match /sessions/{sessionId} {
-        allow read, write: if isOwner(userId);
+        allow get: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow create: if isValidId(userId) && isValidId(sessionId) && isOwner(userId) && isValidSession(incoming(), sessionId);
+        allow update: if isValidId(userId)
+          && isValidId(sessionId)
+          && isOwner(userId)
+          && isValidSession(incoming(), sessionId)
+          && incoming().userId == existing().userId
+          && incoming().id == existing().id;
+        allow delete: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
 
         match /audio/{audioId} {
-          allow read, write: if isOwner(userId);
+          allow get: if isValidId(userId) && isValidId(sessionId) && isValidId(audioId) && isOwner(userId);
+          allow list: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
+          allow create, update: if isValidId(userId) && isValidId(sessionId) && isValidId(audioId) && isOwner(userId) && isValidAudioChunk(incoming());
+          allow delete: if isValidId(userId) && isValidId(sessionId) && isValidId(audioId) && isOwner(userId);
         }
       }
     }
 
-    // Top-level sessions collection for collaborative and cross-user sharing
+    // Top-level sessions collection with strict owner/shared/public boundaries
     match /sessions/{sessionId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
-      allow update: if isSignedIn();
-      allow delete: if isSignedIn() && (
-        resource.data.userId == request.auth.uid ||
-        (resource.data.ownerEmail != null && request.auth.token.email != null && resource.data.ownerEmail == request.auth.token.email)
-      );
+      allow get: if isValidId(sessionId) && isSessionReadable(existing());
+      allow list: if isSessionReadable(existing());
+      allow create: if isValidId(sessionId) && isSignedIn() && isValidSession(incoming(), sessionId);
+      allow update: if isValidId(sessionId)
+        && isSignedIn()
+        && existing().userId == request.auth.uid
+        && isValidSession(incoming(), sessionId)
+        && incoming().userId == existing().userId
+        && incoming().id == existing().id
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && (
+          // Action: Update sharing collaborators
+          incoming().diff(existing()).affectedKeys().hasOnly(['sharedWithEmails', 'sharedWithUids', 'updatedAt']) ||
+          // Action: Toggle public visibility
+          incoming().diff(existing()).affectedKeys().hasOnly(['isPublic', 'updatedAt']) ||
+          // Action: Rename or organize session
+          incoming().diff(existing()).affectedKeys().hasOnly(['sessionName', 'title', 'projectName', 'updatedAt']) ||
+          // Action: Save updated project content
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'ownerEmail', 'ownerName', 'title', 'sessionName', 'projectName',
+            'appDescription', 'appUrl', 'script', 'clipsCount', 'totalDuration', 'isRendered',
+            'combinedVideoUrl', 'youtubeMetadata', 'sharedWithEmails', 'sharedWithUids',
+            'isPublic', 'clips', 'scenes', 'screenshots', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(sessionId) && isSignedIn() && existing().userId == request.auth.uid;
 
+      // Audio subcollection gated by parent session Master Gate
       match /audio/{audioId} {
-        allow read, write: if isSignedIn();
+        allow get: if isValidId(sessionId)
+          && isValidId(audioId)
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && isSessionReadable(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
+        allow list: if isValidId(sessionId)
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && isSessionReadable(get(/databases/$(database)/documents/sessions/$(sessionId)).data);
+        allow create, update: if isValidId(sessionId)
+          && isValidId(audioId)
+          && isSignedIn()
+          && isValidAudioChunk(incoming())
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid;
+        allow delete: if isValidId(sessionId)
+          && isValidId(audioId)
+          && isSignedIn()
+          && exists(/databases/$(database)/documents/sessions/$(sessionId))
+          && get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid;
       }
     }
 
-    // Default catch-all for health / connection checks
-    match /test/{testId} {
-      allow read: if true;
+    // Connection check document (read-only)
+    match /test/connection {
+      allow get: if true;
     }
   }
 }

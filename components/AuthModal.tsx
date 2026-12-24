@@ -39,7 +39,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess
   if (!isOpen) return null;
 
   const currentHostname = typeof window !== "undefined" ? window.location.hostname : "";
-  const projectId = firebaseConfig.projectId || "gen-lang-client-0102282465";
+  const projectId = firebaseConfig.projectId;
   const firebaseSettingsUrl = `https://console.firebase.google.com/project/${projectId}/authentication/settings`;
 
   const handleCopyDomain = () => {
@@ -88,7 +88,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess
       onClose();
     } catch (err: any) {
       console.error("Guest login error:", err);
-      setError(err.message || "Failed to continue as Guest.");
+      if (err.code === "auth/operation-not-allowed" || err.code === "auth/admin-restricted-operation") {
+        setError("Guest (Anonymous) sign-in is not enabled on this Firebase project yet. Please use 'Sign in with Google' above, or enable Anonymous sign-in in Firebase Console > Authentication > Sign-in method.");
+      } else {
+        setError(err.message || "Failed to continue as Guest.");
+      }
     } finally {
       setLoading(false);
     }
@@ -113,7 +117,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess
       onClose();
     } catch (err: any) {
       console.error("Email auth error:", err);
-      if (err.code === "auth/user-not-found" || err.code === "auth/wrong-password" || err.code === "auth/invalid-credential") {
+      if (err.code === "auth/operation-not-allowed" || err.code === "auth/admin-restricted-operation") {
+        setError("Email/Password sign-in is not enabled on this Firebase project yet. Please use 'Sign in with Google', or enable Email/Password in Firebase Console > Authentication > Sign-in method.");
+      } else if (err.code === "auth/user-not-found" || err.code === "auth/wrong-password" || err.code === "auth/invalid-credential") {
         setError("Invalid email or password. You can also sign up a new account.");
       } else if (err.code === "auth/email-already-in-use") {
         setError("This email is already in use. Please sign in instead.");

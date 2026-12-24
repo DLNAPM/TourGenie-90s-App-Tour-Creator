@@ -31,12 +31,9 @@ import {
 import firebaseConfig from "../firebase-applet-config.json";
 import { compressImageForStorage } from "./imageOptimizer";
 
-// Ensure Google Authentication and Firestore use the authorized Firebase project configuration
+// Initialize Firebase directly from the provisioned firebase-applet-config.json
 export const effectiveFirebaseConfig = {
-  ...firebaseConfig,
-  projectId: firebaseConfig.projectId || "gen-lang-client-0102282465",
-  authDomain: firebaseConfig.authDomain || "gen-lang-client-0102282465.firebaseapp.com",
-  storageBucket: firebaseConfig.storageBucket || "gen-lang-client-0102282465.firebasestorage.app"
+  ...firebaseConfig
 };
 
 // Initialize Firebase
@@ -44,7 +41,7 @@ const app = getApps().length === 0 ? initializeApp(effectiveFirebaseConfig) : ge
 export const auth = getAuth(app);
 
 // Use the designated Firestore Database ID and enforce long-polling transport for iframe sandbox reliability
-const dbId = (firebaseConfig as any).firestoreDatabaseId;
+const dbId = firebaseConfig.firestoreDatabaseId;
 let dbInstance;
 try {
   dbInstance = initializeFirestore(app, {
