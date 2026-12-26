@@ -15,8 +15,9 @@ export async function compressImageForStorage(
     return dataUrl;
   }
 
-  // If already small (< 30KB base64), no need to compress further
-  if (dataUrl.length < 35_000) {
+  // If already compact for the requested target size, no need to compress further
+  const skipThreshold = maxDimension <= 360 ? 10_000 : 35_000;
+  if (dataUrl.length < skipThreshold) {
     return dataUrl;
   }
 

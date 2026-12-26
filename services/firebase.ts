@@ -22,6 +22,7 @@ import {
   query, 
   where,
   orderBy, 
+  limit,
   deleteDoc, 
   serverTimestamp,
   updateDoc,
@@ -112,6 +113,7 @@ export interface FirestoreErrorInfo {
 
 // Local Storage Fallback & Quota Management
 const LOCAL_STORAGE_KEY = "tourgenie_local_sessions_v1";
+const lastCloudWriteFingerprint = new Map<string, string>();
 
 let cloudQuotaExceeded = false;
 
@@ -374,13 +376,41 @@ export async function logoutUser(): Promise<void> {
 
 // Session Persistence Helpers
 export async function getSessionAudio(sessionId: string, userId?: string): Promise<Record<string, string>> {
+  // 1. Check server session store first (zero Firestore read units)
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+    if (res.ok) {
+      const serverData = await res.json();
+      if (serverData?.audioByClipId && typeof serverData.audioByClipId === "object") {
+        const audioEntries = Object.entries(serverData.audioByClipId as Record<string, string>);
+        if (audioEntries.length > 0) {
+          const resultMap: Record<string, string> = {};
+          for (const [clipId, audioVal] of audioEntries) {
+            if (typeof audioVal === "string" && audioVal.length > 100) {
+              resultMap[clipId] = audioVal;
+              if (clipId.includes("-")) resultMap[clipId.replace(/-/g, "_")] = audioVal;
+              if (clipId.includes("_")) resultMap[clipId.replace(/_/g, "-")] = audioVal;
+            }
+          }
+          if (Object.keys(resultMap).length > 0) {
+            return resultMap;
+          }
+        }
+      }
+    }
+  } catch (serverErr) {
+    console.warn("Could not fetch server session audio:", serverErr);
+  }
+
+  // 2. Legacy fallback: check Firestore audio subcollection if configured
+  if (!isFirebaseConfigured) return {};
   try {
     const audioCol = collection(db, "sessions", sessionId, "audio");
-    let snap = await getDocs(audioCol);
+    let snap = await getDocs(query(audioCol, limit(50)));
     if (snap.empty && userId) {
       try {
         const userAudioCol = collection(db, "users", userId, "sessions", sessionId, "audio");
-        snap = await getDocs(userAudioCol);
+        snap = await getDocs(query(userAudioCol, limit(50)));
       } catch (userAudioErr) {
         console.warn("Could not fetch user audio subcollection:", userAudioErr);
       }
@@ -435,9 +465,9 @@ export async function saveUserSession(
   const sessionId = session.id || `session_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const currentUser = auth.currentUser;
   
-  // 1. Process and compress screenshots (the authoritative image source)
+  // 1. Process and compress screenshots for local/server storage
   const rawScreenshots = session.screenshots || [];
-  let processedScreenshots = await Promise.all(
+  const processedScreenshots = await Promise.all(
     rawScreenshots.map(async (shot: string) => {
       if (shot?.startsWith("data:image")) {
         return await compressImageForStorage(shot, 640, 0.58);
@@ -446,38 +476,33 @@ export async function saveUserSession(
     })
   );
 
-  // 2. Offload heavy audio (raw PCM TTS can be 1MB+ per clip) into audio subcollection documents
-  // Chunking audio into <=400KB parts guarantees every document is strictly under Firestore's 1,048,576 byte limit
-  const seenChunkIds = new Set<string>();
-  const audioChunksToSave: Array<{ id: string; audioBase64: string }> = [];
+  // 2. Collect audio map ONLY for server backup (NEVER write multi-MB base64 audio blobs to Firestore!)
+  const audioByClipId: Record<string, string> = {};
 
   // Process clips: deduplicate images and strip bulky ephemeral data
   const rawClips = session.clips || [];
   const processedClips = await Promise.all(
     rawClips.map(async (c: any, index: number) => {
       const shotIndex = c.screenshotIndex !== undefined ? c.screenshotIndex : index;
+      const rawParentShot = rawScreenshots[shotIndex] || "";
       const matchingScreenshot = processedScreenshots[shotIndex] || "";
       const rawShot = c.screenshotUrl || c.rawScreenshot || (c.previewUrl?.startsWith("data:image") ? c.previewUrl : "") || "";
       
-      // If clip has a unique screenshot not in processedScreenshots, compress it
+      // Only compress a per-clip shot if it differs from both the raw and compressed parent screenshot
       let compressedShot = "";
-      if (rawShot && rawShot !== matchingScreenshot) {
+      if (rawShot && rawShot !== rawParentShot && rawShot !== matchingScreenshot) {
         compressedShot = rawShot.startsWith("data:image") 
           ? await compressImageForStorage(rawShot, 640, 0.58) 
           : rawShot;
       }
 
-      // Collect audio chunk for dedicated subcollection storage
+      const clipId = c.id || `clip_${index}`;
       if (c.audioUrl && typeof c.audioUrl === 'string' && c.audioUrl.length > 100) {
-        const chunkId = c.id || `clip_${index}`;
-        if (!seenChunkIds.has(chunkId)) {
-          seenChunkIds.add(chunkId);
-          audioChunksToSave.push({ id: chunkId, audioBase64: c.audioUrl });
-        }
+        audioByClipId[clipId] = c.audioUrl;
       }
 
       return {
-        id: c.id || `clip_${index}`,
+        id: clipId,
         order: index,
         title: c.title || c.analysis || `Slide ${index + 1}`,
         duration: c.duration || 15,
@@ -485,12 +510,11 @@ export async function saveUserSession(
         analysis: c.analysis || c.narration || "",
         cameraMotion: c.cameraMotion || "Slow Zoom In",
         resolution: c.resolution || "1080p Full HD",
-        // Avoid duplicating large data URLs: reference screenshot or use lightweight compressed shot
         previewUrl: compressedShot ? "" : (c.previewUrl && !c.previewUrl.startsWith("blob:") && !c.previewUrl.startsWith("data:") ? c.previewUrl : ""),
         videoUrl: c.videoUrl && !c.videoUrl.startsWith("blob:") && !c.videoUrl.startsWith("data:") ? c.videoUrl : "",
         screenshotUrl: compressedShot,
-        rawScreenshot: "", // Do not duplicate image data
-        audioUrl: "", // Offloaded to subcollection / regenerated on the fly
+        rawScreenshot: "",
+        audioUrl: "",
         hasAudio: !!(c.audioUrl && c.audioUrl.length > 100),
         screenshotIndex: shotIndex,
         status: c.status || "ready",
@@ -505,22 +529,19 @@ export async function saveUserSession(
   const rawScenes = session.scenes || [];
   const processedScenes = rawScenes.map((s: any, index: number) => {
     const sceneShotIndex = s.screenshotIndex !== undefined ? s.screenshotIndex : index;
-    if (s.audioUrl && typeof s.audioUrl === 'string' && s.audioUrl.length > 100) {
-      const chunkId = s.id || `scene_${index}`;
-      if (!seenChunkIds.has(chunkId)) {
-        seenChunkIds.add(chunkId);
-        audioChunksToSave.push({ id: chunkId, audioBase64: s.audioUrl });
-      }
+    const sceneId = s.id || `scene_${index}`;
+    if (s.audioUrl && typeof s.audioUrl === 'string' && s.audioUrl.length > 100 && !audioByClipId[sceneId]) {
+      audioByClipId[sceneId] = s.audioUrl;
     }
 
     return {
-      id: s.id || `scene_${index}`,
+      id: sceneId,
       timestamp: s.timestamp || `0:${(index * 15).toString().padStart(2, '0')}`,
       duration: s.duration || 15,
       visualPrompt: s.visualPrompt || s.title || `Slide ${index + 1}`,
       narration: s.narration || "",
       videoUrl: s.videoUrl && !s.videoUrl.startsWith("blob:") && !s.videoUrl.startsWith("data:") ? s.videoUrl : "",
-      audioUrl: "", // Offloaded to subcollection
+      audioUrl: "",
       hasAudio: !!(s.audioUrl && s.audioUrl.length > 100),
       screenshotIndex: sceneShotIndex,
       status: s.status || "completed",
@@ -541,7 +562,7 @@ export async function saveUserSession(
     ? session.combinedVideoUrl
     : "";
 
-  let cleanSessionData: SavedProjectSession = {
+  const localSessionData: SavedProjectSession = {
     id: sessionId,
     userId,
     ownerEmail: currentUser?.email || session.ownerEmail || "",
@@ -563,38 +584,21 @@ export async function saveUserSession(
     clips: processedClips,
     scenes: processedScenes,
     screenshots: processedScreenshots,
-    updatedAt: serverTimestamp()
+    updatedAt: Date.now()
   };
 
-  // 4. Strict Document Size Guard (Firestore max: 1,048,576 bytes)
-  let estimatedBytes = new Blob([JSON.stringify(cleanSessionData)]).size;
-  if (estimatedBytes > 750_000) {
-    console.warn(`[TourGenie] Session size ${estimatedBytes} bytes approaches 1MB limit. Running high-efficiency compression...`);
-    // Re-compress screenshots aggressively (480px, 0.42 quality)
-    cleanSessionData.screenshots = await Promise.all(
-      cleanSessionData.screenshots.map(shot => 
-        shot?.startsWith("data:image") ? compressImageForStorage(shot, 480, 0.42) : shot
-      )
-    );
-    // Remove any per-clip screenshotUrl strings, letting them reference screenshots array
-    cleanSessionData.clips = cleanSessionData.clips.map(c => ({
-      ...c,
-      screenshotUrl: "",
-      previewUrl: ""
-    }));
-    estimatedBytes = new Blob([JSON.stringify(cleanSessionData)]).size;
-    console.log(`[TourGenie] Reduced session size to ${estimatedBytes} bytes.`);
-  }
+  // Always save full quality metadata + screenshots to local storage first (instant, 100% resilient)
+  saveLocalSession(localSessionData);
 
-  // Always save to local storage first (instant, 100% resilient)
-  saveLocalSession(cleanSessionData);
-
-  // Sync to server store for seamless cross-client and offline backup
+  // Sync full session + audio map to server store (zero Firestore quota cost)
   try {
     fetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cleanSessionData)
+      body: JSON.stringify({
+        ...localSessionData,
+        ...(Object.keys(audioByClipId).length > 0 ? { audioByClipId } : {})
+      })
     }).catch(() => {});
   } catch {}
 
@@ -605,66 +609,90 @@ export async function saveUserSession(
 
   // If cloud write quota was previously reached today, preserve locally and return without stalling write streams
   if (getCloudQuotaExceeded()) {
-    console.warn(`[TourGenie] Cloud quota reached today. Session ${sessionId} safely stored locally.`);
+    console.warn(`[TourGenie] Cloud quota reached today. Session ${sessionId} safely stored locally and on server.`);
+    return sessionId;
+  }
+
+  // 4. Build an ultra-compact Firestore payload (Enterprise bills 1 write unit per 1 KiB of doc + indexed fields)
+  // Never store base64 audio or duplicated per-clip images in Firestore; keep thumbnails tiny and capped under 80 KB total.
+  let cloudScreenshots = await Promise.all(
+    processedScreenshots.map(async (shot: string) => {
+      if (shot?.startsWith("data:image")) {
+        return await compressImageForStorage(shot, 280, 0.32);
+      }
+      return shot || "";
+    })
+  );
+
+  const cloudClips = processedClips.map(c => ({
+    ...c,
+    screenshotUrl: "",
+    previewUrl: c.previewUrl && !c.previewUrl.startsWith("data:") ? c.previewUrl : "",
+    rawScreenshot: "",
+    audioUrl: ""
+  }));
+
+  const cloudPayloadBase: Omit<SavedProjectSession, "updatedAt"> = {
+    id: sessionId,
+    userId,
+    ownerEmail: localSessionData.ownerEmail,
+    ownerName: localSessionData.ownerName,
+    title: effectiveSessionName,
+    sessionName: effectiveSessionName,
+    projectName: effectiveProjectName,
+    appDescription: localSessionData.appDescription,
+    appUrl: localSessionData.appUrl,
+    script: localSessionData.script,
+    clipsCount,
+    totalDuration,
+    isRendered: localSessionData.isRendered,
+    combinedVideoUrl: safeCombinedVideoUrl,
+    youtubeMetadata: localSessionData.youtubeMetadata,
+    sharedWithEmails: localSessionData.sharedWithEmails,
+    sharedWithUids: localSessionData.sharedWithUids,
+    isPublic: localSessionData.isPublic,
+    clips: cloudClips,
+    scenes: processedScenes,
+    screenshots: cloudScreenshots
+  };
+
+  let cloudBytes = new Blob([JSON.stringify(cloudPayloadBase)]).size;
+  if (cloudBytes > 80_000) {
+    // Re-compress thumbnails aggressively (180px, 0.22)
+    cloudScreenshots = await Promise.all(
+      cloudScreenshots.map(shot =>
+        shot?.startsWith("data:image") ? compressImageForStorage(shot, 180, 0.22) : shot
+      )
+    );
+    cloudPayloadBase.screenshots = cloudScreenshots;
+    cloudBytes = new Blob([JSON.stringify(cloudPayloadBase)]).size;
+  }
+  if (cloudBytes > 80_000) {
+    // Strip base64 image payloads from Firestore to protect daily write units (full images remain in local + server store)
+    cloudPayloadBase.screenshots = cloudScreenshots.map(shot => (shot?.startsWith("data:image") ? "" : shot));
+  }
+
+  // Skip no-op Firestore write if the cloud payload hasn't changed since our last cloud save
+  const fingerprint = JSON.stringify(cloudPayloadBase);
+  if (lastCloudWriteFingerprint.get(sessionId) === fingerprint) {
     return sessionId;
   }
 
   try {
-    // Save clean root session document ONLY (single source of truth, eliminates duplicate write volume)
     const globalSessionRef = doc(db, "sessions", sessionId);
-    await setDoc(globalSessionRef, cleanSessionData, { merge: true });
-
-    // 5. Save heavy audio chunks to audio subcollections in parallel (single collection)
-    if (audioChunksToSave.length > 0) {
-      const MAX_AUDIO_PART_SIZE = 400_000;
-      Promise.allSettled(
-        audioChunksToSave.map(async (chunk) => {
-          try {
-            const rawAudio = chunk.audioBase64;
-            if (!rawAudio) return;
-
-            if (rawAudio.length <= MAX_AUDIO_PART_SIZE) {
-              const audioDocRef = doc(db, "sessions", sessionId, "audio", chunk.id);
-              await setDoc(audioDocRef, {
-                clipId: chunk.id,
-                partIndex: 0,
-                totalParts: 1,
-                data: rawAudio,
-                audioBase64: rawAudio,
-                updatedAt: serverTimestamp()
-              }, { merge: true });
-            } else {
-              const totalParts = Math.ceil(rawAudio.length / MAX_AUDIO_PART_SIZE);
-              for (let p = 0; p < totalParts; p++) {
-                const partSlice = rawAudio.slice(p * MAX_AUDIO_PART_SIZE, (p + 1) * MAX_AUDIO_PART_SIZE);
-                const partDocId = `${chunk.id}__p${p}`;
-                const audioDocRef = doc(db, "sessions", sessionId, "audio", partDocId);
-                await setDoc(audioDocRef, {
-                  clipId: chunk.id,
-                  partIndex: p,
-                  totalParts,
-                  data: partSlice,
-                  updatedAt: serverTimestamp()
-                }, { merge: true });
-              }
-            }
-          } catch (audioErr) {
-            if (isQuotaError(audioErr)) {
-              setCloudQuotaExceeded(true);
-            }
-          }
-        })
-      ).catch(() => {});
-    }
-
+    await setDoc(globalSessionRef, {
+      ...cloudPayloadBase,
+      updatedAt: serverTimestamp()
+    }, { merge: true });
+    lastCloudWriteFingerprint.set(sessionId, fingerprint);
     return sessionId;
   } catch (error) {
     const rawMsg = error instanceof Error ? error.message : String(error);
     const isOffline = rawMsg.includes("client is offline") || rawMsg.includes("offline");
     if (isQuotaError(error) || isOffline) {
       if (isQuotaError(error)) setCloudQuotaExceeded(true);
-      console.warn(`[TourGenie] Cloud database unavailable or offline (${rawMsg}). Session ${sessionId} safely preserved in local and server storage.`);
-      return sessionId; // Do not crash the application!
+      console.warn(`[TourGenie] Cloud database unavailable or quota reached (${rawMsg}). Session ${sessionId} safely preserved in local and server storage.`);
+      return sessionId;
     }
     handleFirestoreError(error, OperationType.WRITE, `sessions/${sessionId}`);
   }
@@ -706,14 +734,17 @@ export async function getUserSessions(userId: string): Promise<SavedProjectSessi
   if (isFirebaseConfigured) {
     try {
       const globalCol = collection(db, "sessions");
-      const q = query(globalCol, where("userId", "==", userId));
+      const q = query(globalCol, where("userId", "==", userId), limit(50));
       const snap = await getDocs(q);
       
       snap.forEach((d) => {
         const data = d.data() as SavedProjectSession;
+        const existingLocal = sessionsMap.get(d.id);
+        // Prefer richer local/server screenshots when available over stripped/tiny cloud thumbnails
         sessionsMap.set(d.id, {
           ...data,
-          id: data?.id || d.id
+          id: data?.id || d.id,
+          screenshots: (existingLocal?.screenshots?.some(Boolean) ? existingLocal.screenshots : data.screenshots) || []
         });
       });
     } catch (error) {
@@ -741,7 +772,7 @@ export async function getSharedWithMeSessions(userEmail: string): Promise<SavedP
   if (!userEmail || !isFirebaseConfigured) return [];
   try {
     const globalCol = collection(db, "sessions");
-    const q = query(globalCol, where("sharedWithEmails", "array-contains", userEmail.toLowerCase().trim()));
+    const q = query(globalCol, where("sharedWithEmails", "array-contains", userEmail.toLowerCase().trim()), limit(50));
     const snap = await getDocs(q);
     const sessions: SavedProjectSession[] = [];
     snap.forEach((d) => {
@@ -766,7 +797,7 @@ export async function getPublicSessions(): Promise<SavedProjectSession[]> {
   if (!isFirebaseConfigured) return [];
   try {
     const globalCol = collection(db, "sessions");
-    const q = query(globalCol, where("isPublic", "==", true));
+    const q = query(globalCol, where("isPublic", "==", true), limit(50));
     const snap = await getDocs(q);
     const sessions: SavedProjectSession[] = [];
     snap.forEach((d) => {
