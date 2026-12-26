@@ -3,9 +3,9 @@ import {
   loginWithGoogle, 
   loginAsGuest, 
   loginWithEmail, 
-  signupWithEmail 
+  signupWithEmail,
+  effectiveFirebaseConfig
 } from "../services/firebase";
-import firebaseConfig from "../firebase-applet-config.json";
 import { 
   XMarkIcon, 
   SparklesIcon, 
@@ -39,8 +39,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({ isOpen, onClose, onSuccess
   if (!isOpen) return null;
 
   const currentHostname = typeof window !== "undefined" ? window.location.hostname : "";
-  const projectId = firebaseConfig.projectId;
-  const firebaseSettingsUrl = `https://console.firebase.google.com/project/${projectId}/authentication/settings`;
+  const projectId = effectiveFirebaseConfig.projectId || "";
+  const firebaseSettingsUrl = projectId
+    ? `https://console.firebase.google.com/project/${projectId}/authentication/settings`
+    : "https://console.firebase.google.com/";
 
   const handleCopyDomain = () => {
     if (!currentHostname) return;

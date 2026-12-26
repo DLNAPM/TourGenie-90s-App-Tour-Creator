@@ -52,7 +52,53 @@ async function startServer() {
     limits: { fileSize: 250 * 1024 * 1024 } // 250MB per file
   });
 
+  function getFirebaseRuntimeConfig() {
+    let fileConfig: Record<string, string> = {};
+    try {
+      const cfgPath = path.join(process.cwd(), "firebase-applet-config.json");
+      if (fs.existsSync(cfgPath)) {
+        fileConfig = JSON.parse(fs.readFileSync(cfgPath, "utf8")) || {};
+      }
+    } catch {}
+
+    const pick = (envKey: string, viteKey: string, fileKey: string) => {
+      const candidates = [process.env[envKey], process.env[viteKey], fileConfig[fileKey]];
+      for (const c of candidates) {
+        if (typeof c === "string" && c.trim().length > 0) {
+          return c.trim();
+        }
+      }
+      return "";
+    };
+
+    return {
+      projectId: pick("FIREBASE_PROJECT_ID", "VITE_FIREBASE_PROJECT_ID", "projectId"),
+      appId: pick("FIREBASE_APP_ID", "VITE_FIREBASE_APP_ID", "appId"),
+      apiKey: pick("FIREBASE_API_KEY", "VITE_FIREBASE_API_KEY", "apiKey"),
+      authDomain: pick("FIREBASE_AUTH_DOMAIN", "VITE_FIREBASE_AUTH_DOMAIN", "authDomain"),
+      firestoreDatabaseId: pick("FIREBASE_FIRESTORE_DATABASE_ID", "VITE_FIREBASE_FIRESTORE_DATABASE_ID", "firestoreDatabaseId"),
+      storageBucket: pick("FIREBASE_STORAGE_BUCKET", "VITE_FIREBASE_STORAGE_BUCKET", "storageBucket"),
+      messagingSenderId: pick("FIREBASE_MESSAGING_SENDER_ID", "VITE_FIREBASE_MESSAGING_SENDER_ID", "messagingSenderId"),
+      measurementId: pick("FIREBASE_MEASUREMENT_ID", "VITE_FIREBASE_MEASUREMENT_ID", "measurementId"),
+      oAuthClientId: pick("FIREBASE_OAUTH_CLIENT_ID", "VITE_FIREBASE_OAUTH_CLIENT_ID", "oAuthClientId"),
+      recaptchaSiteKey: pick("FIREBASE_RECAPTCHA_SITE_KEY", "VITE_FIREBASE_RECAPTCHA_SITE_KEY", "recaptchaSiteKey"),
+    };
+  }
+
   // --- API Routes ---
+  app.get("/firebase-config.js", (_req, res) => {
+    const cfg = getFirebaseRuntimeConfig();
+    const safeJson = JSON.stringify(cfg).replace(/</g, "\\u003c");
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(`window.__FIREBASE_CONFIG__ = ${safeJson};`);
+  });
+
+  app.get("/api/firebase-config", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(getFirebaseRuntimeConfig());
+  });
+
   app.get("/api/health", (_req, res) => {
     res.json({ status: "ok" });
   });

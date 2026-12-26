@@ -28,20 +28,31 @@ import {
   arrayUnion,
   arrayRemove
 } from "firebase/firestore";
-import firebaseConfig from "../firebase-applet-config.json";
+import { resolvedFirebaseConfig, isFirebaseConfigured } from "./firebaseConfig";
 import { compressImageForStorage } from "./imageOptimizer";
 
-// Initialize Firebase directly from the provisioned firebase-applet-config.json
+export { isFirebaseConfigured };
+
+// Initialize Firebase from Render.com environment variables (injected via /firebase-config.js or VITE_FIREBASE_*)
 export const effectiveFirebaseConfig = {
-  ...firebaseConfig
+  ...resolvedFirebaseConfig
 };
 
+const initConfig = isFirebaseConfigured
+  ? effectiveFirebaseConfig
+  : {
+      ...effectiveFirebaseConfig,
+      apiKey: effectiveFirebaseConfig.apiKey || "unconfigured",
+      projectId: effectiveFirebaseConfig.projectId || "unconfigured-project",
+      authDomain: effectiveFirebaseConfig.authDomain || "unconfigured-project.firebaseapp.com",
+    };
+
 // Initialize Firebase
-const app = getApps().length === 0 ? initializeApp(effectiveFirebaseConfig) : getApp();
+const app = getApps().length === 0 ? initializeApp(initConfig) : getApp();
 export const auth = getAuth(app);
 
 // Use the designated Firestore Database ID and enforce long-polling transport for iframe sandbox reliability
-const dbId = firebaseConfig.firestoreDatabaseId;
+const dbId = effectiveFirebaseConfig.firestoreDatabaseId;
 let dbInstance;
 try {
   dbInstance = initializeFirestore(app, {
@@ -53,6 +64,14 @@ try {
     : getFirestore(app);
 }
 export const db = dbInstance;
+
+function assertFirebaseConfigured(): void {
+  if (!isFirebaseConfigured) {
+    throw new Error(
+      "Firebase environment variables are not configured. Set FIREBASE_API_KEY, FIREBASE_AUTH_DOMAIN, FIREBASE_PROJECT_ID, FIREBASE_STORAGE_BUCKET, FIREBASE_MESSAGING_SENDER_ID, FIREBASE_APP_ID, and FIREBASE_FIRESTORE_DATABASE_ID in Render.com Environment Variables."
+    );
+  }
+}
 
 // Standard Google Auth Provider for User Login
 export const googleProvider = new GoogleAuthProvider();
@@ -227,6 +246,7 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
 // Connection validation
 export async function testConnection(): Promise<boolean> {
+  if (!isFirebaseConfigured) return false;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
@@ -237,7 +257,9 @@ export async function testConnection(): Promise<boolean> {
     return false;
   }
 }
-testConnection().catch(() => {});
+if (isFirebaseConfigured) {
+  testConnection().catch(() => {});
+}
 
 export interface SavedProjectSession {
   id: string;
@@ -267,6 +289,7 @@ export interface SavedProjectSession {
 
 // Auth Helpers
 export async function loginWithGoogle(): Promise<User> {
+  assertFirebaseConfigured();
   const result = await signInWithPopup(auth, googleProvider);
   const user = result.user;
   
@@ -289,6 +312,7 @@ export async function loginWithGoogle(): Promise<User> {
 }
 
 export async function authorizeYouTubeChannel(): Promise<{ user: User; accessToken: string }> {
+  assertFirebaseConfigured();
   const result = await signInWithPopup(auth, youtubeAuthProvider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const accessToken = credential?.accessToken;
@@ -299,6 +323,7 @@ export async function authorizeYouTubeChannel(): Promise<{ user: User; accessTok
 }
 
 export async function loginAsGuest(): Promise<User> {
+  assertFirebaseConfigured();
   const result = await signInAnonymously(auth);
   const user = result.user;
   
@@ -318,11 +343,13 @@ export async function loginAsGuest(): Promise<User> {
 }
 
 export async function loginWithEmail(email: string, pass: string): Promise<User> {
+  assertFirebaseConfigured();
   const result = await signInWithEmailAndPassword(auth, email, pass);
   return result.user;
 }
 
 export async function signupWithEmail(email: string, pass: string): Promise<User> {
+  assertFirebaseConfigured();
   const result = await createUserWithEmailAndPassword(auth, email, pass);
   const user = result.user;
   try {
@@ -571,6 +598,11 @@ export async function saveUserSession(
     }).catch(() => {});
   } catch {}
 
+  if (!isFirebaseConfigured) {
+    console.warn(`[TourGenie] Firebase env vars not configured. Session ${sessionId} safely stored locally and on server.`);
+    return sessionId;
+  }
+
   // If cloud write quota was previously reached today, preserve locally and return without stalling write streams
   if (getCloudQuotaExceeded()) {
     console.warn(`[TourGenie] Cloud quota reached today. Session ${sessionId} safely stored locally.`);
@@ -671,26 +703,28 @@ export async function getUserSessions(userId: string): Promise<SavedProjectSessi
   }
 
   // 3. Fetch from Firestore if available
-  try {
-    const globalCol = collection(db, "sessions");
-    const q = query(globalCol, where("userId", "==", userId));
-    const snap = await getDocs(q);
-    
-    snap.forEach((d) => {
-      const data = d.data() as SavedProjectSession;
-      sessionsMap.set(d.id, {
-        ...data,
-        id: data?.id || d.id
+  if (isFirebaseConfigured) {
+    try {
+      const globalCol = collection(db, "sessions");
+      const q = query(globalCol, where("userId", "==", userId));
+      const snap = await getDocs(q);
+      
+      snap.forEach((d) => {
+        const data = d.data() as SavedProjectSession;
+        sessionsMap.set(d.id, {
+          ...data,
+          id: data?.id || d.id
+        });
       });
-    });
-  } catch (error) {
-    const rawMsg = error instanceof Error ? error.message : String(error);
-    const isOffline = rawMsg.includes("client is offline") || rawMsg.includes("offline");
-    if (isQuotaError(error) || isOffline) {
-      if (isQuotaError(error)) setCloudQuotaExceeded(true);
-      console.warn(`[TourGenie] Firestore offline or throttled (${rawMsg}); returning local & server sessions.`);
-    } else {
-      console.warn("Could not query Firestore sessions:", error);
+    } catch (error) {
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const isOffline = rawMsg.includes("client is offline") || rawMsg.includes("offline");
+      if (isQuotaError(error) || isOffline) {
+        if (isQuotaError(error)) setCloudQuotaExceeded(true);
+        console.warn(`[TourGenie] Firestore offline or throttled (${rawMsg}); returning local & server sessions.`);
+      } else {
+        console.warn("Could not query Firestore sessions:", error);
+      }
     }
   }
 
@@ -704,7 +738,7 @@ export async function getUserSessions(userId: string): Promise<SavedProjectSessi
 }
 
 export async function getSharedWithMeSessions(userEmail: string): Promise<SavedProjectSession[]> {
-  if (!userEmail) return [];
+  if (!userEmail || !isFirebaseConfigured) return [];
   try {
     const globalCol = collection(db, "sessions");
     const q = query(globalCol, where("sharedWithEmails", "array-contains", userEmail.toLowerCase().trim()));
@@ -729,6 +763,7 @@ export async function getSharedWithMeSessions(userEmail: string): Promise<SavedP
 }
 
 export async function getPublicSessions(): Promise<SavedProjectSession[]> {
+  if (!isFirebaseConfigured) return [];
   try {
     const globalCol = collection(db, "sessions");
     const q = query(globalCol, where("isPublic", "==", true));
@@ -774,6 +809,7 @@ export async function getSessionById(sessionId: string): Promise<SavedProjectSes
   }
 
   // 3. Check Firestore cloud
+  if (!isFirebaseConfigured) return null;
   try {
     const sessionRef = doc(db, "sessions", sessionId);
     const snap = await getDoc(sessionRef);
