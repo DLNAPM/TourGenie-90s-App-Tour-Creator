@@ -35,10 +35,13 @@ service cloud.firestore {
     }
 
     function isSessionReadable(data) {
-      return data.isPublic == true
-        || (isSignedIn() && data.userId == request.auth.uid)
-        || (isSignedIn() && data.sharedWithUids is list && request.auth.uid in data.sharedWithUids)
-        || (isVerifiedEmail() && data.sharedWithEmails is list && request.auth.token.email.lower() in data.sharedWithEmails);
+      return ('isPublic' in data && data.isPublic == true)
+        || (isSignedIn() && 'userId' in data && data.userId == request.auth.uid)
+        || (isSignedIn() && 'sharedWithUids' in data && data.sharedWithUids is list && request.auth.uid in data.sharedWithUids)
+        || (isVerifiedEmail() && 'sharedWithEmails' in data && data.sharedWithEmails is list && (
+          request.auth.token.email in data.sharedWithEmails ||
+          request.auth.token.email.lower() in data.sharedWithEmails
+        ));
     }
 
     // Validation Blueprint: UserProfile
@@ -145,7 +148,11 @@ service cloud.firestore {
     // Top-level sessions collection with strict owner/shared/public boundaries
     match /sessions/{sessionId} {
       allow get: if isValidId(sessionId) && isSessionReadable(existing());
-      allow list: if isSessionReadable(existing());
+      allow list: if resource.data.isPublic == true
+        || (isSignedIn() && resource.data.userId == request.auth.uid)
+        || (isSignedIn() && request.auth.uid in resource.data.sharedWithUids)
+        || (isVerifiedEmail() && request.auth.token.email in resource.data.sharedWithEmails)
+        || (isVerifiedEmail() && request.auth.token.email.lower() in resource.data.sharedWithEmails);
       allow create: if isValidId(sessionId) && isSignedIn() && isValidSession(incoming(), sessionId);
       allow update: if isValidId(sessionId)
         && isSignedIn()
