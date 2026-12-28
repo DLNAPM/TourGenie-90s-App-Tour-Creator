@@ -675,23 +675,29 @@ export default function App() {
     });
   };
 
-  const handleConfirmMatchAndStitch = async (matchedItems: SceneMatchItem[]) => {
-    const updatedClips: EditorClip[] = matchedItems.map((item, idx) => ({
-      id: item.id || `scene-clip-${idx}-${Date.now()}`,
-      file: item.file,
-      previewUrl: item.previewUrl,
-      duration: Math.max(1, item.duration || 30),
-      status: 'ready',
-      narration: item.narration,
-      audioUrl: item.audioUrl,
-      title: item.title || `Scene ${idx + 1}`,
-      screenshotUrl: item.screenshotUrl || item.previewUrl,
-      rawScreenshot: item.rawScreenshot,
-      videoUrl: item.videoUrl || item.previewUrl,
-      useVoiceover: item.useVoiceover !== false,
-      narrationStartOffset: Math.max(0, item.narrationStartOffset || 0),
-      trimEnd: item.trimEnd && item.trimEnd > 0 ? item.trimEnd : undefined
-    }));
+  const applyMatchedItemsToProject = (matchedItems: SceneMatchItem[]): EditorClip[] => {
+    const isImageDataOrUrl = (url?: string) =>
+      !url || url.startsWith('data:image') || /\.(png|jpe?g|webp|gif|bmp)(\?.*)?$/i.test(url);
+
+    const updatedClips: EditorClip[] = matchedItems.map((item, idx) => {
+      const clearVideo = item.isImageReplaced || isImageDataOrUrl(item.videoUrl);
+      return {
+        id: item.id || `scene-clip-${idx}-${Date.now()}`,
+        file: item.file,
+        previewUrl: item.previewUrl,
+        duration: Math.max(1, item.duration || 30),
+        status: 'ready',
+        narration: item.narration,
+        audioUrl: item.audioUrl,
+        title: item.title || `Scene ${idx + 1}`,
+        screenshotUrl: item.screenshotUrl || item.previewUrl,
+        rawScreenshot: item.rawScreenshot || (item.isImageReplaced ? item.previewUrl : undefined),
+        videoUrl: clearVideo ? undefined : item.videoUrl,
+        useVoiceover: item.useVoiceover !== false,
+        narrationStartOffset: Math.max(0, item.narrationStartOffset || 0),
+        trimEnd: item.trimEnd && item.trimEnd > 0 ? item.trimEnd : undefined
+      };
+    });
 
     setEditorState(prev => ({
       ...prev,
@@ -699,33 +705,58 @@ export default function App() {
       isRendered: false
     }));
 
+    // Propagate replaced images and updated metadata to Creator scenes and project screenshots
+    const hasReplacedImages = matchedItems.some(it => it.isImageReplaced);
+    if (hasReplacedImages) {
+      setInput(prev => {
+        const nextShots = [...prev.screenshots];
+        matchedItems.forEach((item, idx) => {
+          if (item.isImageReplaced && item.previewUrl) {
+            const targetShotIdx = item.screenshotIndex !== undefined ? item.screenshotIndex : idx;
+            while (nextShots.length <= targetShotIdx) {
+              nextShots.push('');
+            }
+            nextShots[targetShotIdx] = item.previewUrl;
+          }
+        });
+        return { ...prev, screenshots: nextShots };
+      });
+    }
+
+    setState(prev => {
+      if (!prev.scenes || prev.scenes.length === 0) return prev;
+      const nextScenes = prev.scenes.map((scene, sIdx) => {
+        const matched = matchedItems.find(m => m.id === scene.id) || matchedItems[sIdx];
+        if (!matched) return scene;
+        return {
+          ...scene,
+          narration: matched.narration,
+          audioUrl: matched.audioUrl ?? scene.audioUrl,
+          useVoiceover: matched.useVoiceover !== false,
+          narrationStartOffset: Math.max(0, matched.narrationStartOffset || 0),
+          trimEnd: matched.trimEnd && matched.trimEnd > 0 ? matched.trimEnd : undefined,
+          ...(matched.isImageReplaced
+            ? {
+                screenshotUrl: matched.previewUrl,
+                videoUrl: undefined
+              }
+            : {})
+        };
+      });
+      return { ...prev, scenes: nextScenes };
+    });
+
+    return updatedClips;
+  };
+
+  const handleConfirmMatchAndStitch = async (matchedItems: SceneMatchItem[]) => {
+    const updatedClips = applyMatchedItemsToProject(matchedItems);
     setIsMatcherModalOpen(false);
     await handleRenderProject({ customClips: updatedClips });
   };
 
   const handleSaveMatchesToTimeline = (matchedItems: SceneMatchItem[]) => {
-    const updatedClips: EditorClip[] = matchedItems.map((item, idx) => ({
-      id: item.id || `scene-clip-${idx}-${Date.now()}`,
-      file: item.file,
-      previewUrl: item.previewUrl,
-      duration: Math.max(1, item.duration || 30),
-      status: 'ready',
-      narration: item.narration,
-      audioUrl: item.audioUrl,
-      title: item.title || `Scene ${idx + 1}`,
-      screenshotUrl: item.screenshotUrl || item.previewUrl,
-      rawScreenshot: item.rawScreenshot,
-      videoUrl: item.videoUrl || item.previewUrl,
-      useVoiceover: item.useVoiceover !== false,
-      narrationStartOffset: Math.max(0, item.narrationStartOffset || 0),
-      trimEnd: item.trimEnd && item.trimEnd > 0 ? item.trimEnd : undefined
-    }));
-
-    setEditorState(prev => ({
-      ...prev,
-      clips: updatedClips,
-      isRendered: false
-    }));
+    applyMatchedItemsToProject(matchedItems);
   };
 
   const handleGenerateVoiceover = async (text: string): Promise<string> => {
@@ -733,38 +764,49 @@ export default function App() {
   };
 
   const scenesForMatcher: SceneMatchItem[] = useMemo(() => {
+    const isImageDataOrUrl = (url?: string) =>
+      !url || url.startsWith('data:image') || /\.(png|jpe?g|webp|gif|bmp)(\?.*)?$/i.test(url);
+
     if (editorState.clips.length > 0) {
-      return editorState.clips.map((clip, idx) => ({
-        id: clip.id,
-        title: clip.title || `Scene ${idx + 1}`,
-        previewUrl: clip.previewUrl,
-        duration: Math.max(1, clip.duration || 30),
-        narration: cleanNarrationText(clip.narration || ''),
-        audioUrl: clip.audioUrl,
-        screenshotUrl: clip.screenshotUrl || clip.previewUrl,
-        rawScreenshot: clip.rawScreenshot,
-        file: clip.file,
-        videoUrl: clip.videoUrl || clip.previewUrl,
-        useVoiceover: clip.useVoiceover !== false,
-        narrationStartOffset: Math.max(0, clip.narrationStartOffset || 0),
-        trimEnd: clip.trimEnd
-      }));
+      return editorState.clips.map((clip, idx) => {
+        const validVideoUrl = !isImageDataOrUrl(clip.videoUrl) ? clip.videoUrl : (!isImageDataOrUrl(clip.previewUrl) ? clip.previewUrl : undefined);
+        return {
+          id: clip.id,
+          title: clip.title || `Scene ${idx + 1}`,
+          previewUrl: clip.previewUrl,
+          duration: Math.max(1, clip.duration || 30),
+          narration: cleanNarrationText(clip.narration || ''),
+          audioUrl: clip.audioUrl,
+          screenshotUrl: clip.screenshotUrl || clip.previewUrl,
+          rawScreenshot: clip.rawScreenshot,
+          file: clip.file,
+          videoUrl: validVideoUrl,
+          screenshotIndex: idx,
+          useVoiceover: clip.useVoiceover !== false,
+          narrationStartOffset: Math.max(0, clip.narrationStartOffset || 0),
+          trimEnd: clip.trimEnd
+        };
+      });
     }
     return state.scenes.map((scene, idx) => {
       const screenshotIndex = scene.screenshotIndex !== undefined 
         ? scene.screenshotIndex 
-        : (input.screenshots.length > 0 ? (idx % input.screenshots.length) : undefined);
-      const screenshot = screenshotIndex !== undefined ? input.screenshots[screenshotIndex] : undefined;
+        : (input.screenshots.length > 0 ? (idx % input.screenshots.length) : idx);
+      const screenshot = (scene.screenshotUrl && scene.screenshotUrl.startsWith('data:image'))
+        ? scene.screenshotUrl
+        : (screenshotIndex !== undefined ? input.screenshots[screenshotIndex] : undefined);
+      const validVideoUrl = !isImageDataOrUrl(scene.videoUrl) ? scene.videoUrl : undefined;
       return {
         id: scene.id || `creator-scene-${idx}`,
         title: `Scene ${idx + 1}: ${scene.visualPrompt || scene.timestamp || ''}`,
-        previewUrl: scene.videoUrl || screenshot || '',
+        previewUrl: validVideoUrl || screenshot || '',
         duration: Math.max(1, scene.duration || 30),
         narration: cleanNarrationText(scene.narration || ''),
         audioUrl: scene.audioUrl,
-        screenshotUrl: scene.screenshotUrl || scene.videoUrl,
+        screenshotUrl: scene.screenshotUrl || screenshot || validVideoUrl,
         rawScreenshot: screenshot,
-        videoUrl: scene.videoUrl,
+        videoUrl: validVideoUrl,
+        screenshotIndex,
         useVoiceover: scene.useVoiceover !== false,
         narrationStartOffset: Math.max(0, scene.narrationStartOffset || 0),
         trimEnd: scene.trimEnd
@@ -779,9 +821,11 @@ export default function App() {
     const screenshotIndex = scene.screenshotIndex !== undefined 
       ? scene.screenshotIndex 
       : (input.screenshots.length > 0 ? (sceneIndex % input.screenshots.length) : undefined);
-    const screenshot = (screenshotIndex !== undefined && input.screenshots[screenshotIndex])
-      ? input.screenshots[screenshotIndex]
-      : (input.screenshots.length > 0 ? input.screenshots[sceneIndex % input.screenshots.length] : undefined);
+    const screenshot = (scene.screenshotUrl && scene.screenshotUrl.startsWith('data:image'))
+      ? scene.screenshotUrl
+      : (screenshotIndex !== undefined && input.screenshots[screenshotIndex])
+        ? input.screenshots[screenshotIndex]
+        : (input.screenshots.length > 0 ? input.screenshots[sceneIndex % input.screenshots.length] : undefined);
 
     const updatedScenes = [...state.scenes];
     updatedScenes[sceneIndex].status = 'generating';
@@ -834,9 +878,11 @@ export default function App() {
           let videoUrl = clip.videoUrl || clip.previewUrl;
           const isLikelyImage = !videoUrl || 
             (clip.screenshotUrl && !clip.videoUrl) ||
-            (clip.file && clip.file.type.startsWith('image/')) ||
+            (!clip.videoUrl && clip.file && clip.file.type.startsWith('image/')) ||
             videoUrl.startsWith('data:image') || 
             /\.(png|jpe?g|webp|gif|bmp)(\?.*)?$/i.test(videoUrl);
+
+          const clipAudioForRender = clip.useVoiceover === false ? undefined : clip.audioUrl;
 
           if (isLikelyImage) {
             const shot = clip.screenshotUrl || clip.rawScreenshot || clip.previewUrl;
@@ -845,7 +891,7 @@ export default function App() {
               videoUrl = await tourService.generateSceneVideo(
                 { id: clip.id, timestamp: '', visualPrompt: clip.title || '', narration: cleanNarrationText(clip.narration || ''), status: 'completed', trimEnd: clip.trimEnd },
                 shot,
-                { duration: effectiveClipDur, audioBase64: clip.audioUrl, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0, trimEnd: clip.trimEnd }
+                { duration: effectiveClipDur, audioBase64: clipAudioForRender, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0, trimEnd: clip.trimEnd }
               );
               clip.videoUrl = videoUrl;
               clip.previewUrl = videoUrl;
@@ -867,7 +913,7 @@ export default function App() {
                 videoUrl = await tourService.generateSceneVideo(
                   { id: clip.id, timestamp: '', visualPrompt: clip.title || '', narration: cleanNarrationText(clip.narration || ''), status: 'completed', trimEnd: clip.trimEnd },
                   shot,
-                  { duration: effectiveClipDur, audioBase64: clip.audioUrl, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0, trimEnd: clip.trimEnd }
+                  { duration: effectiveClipDur, audioBase64: clipAudioForRender, sceneIndex: i, narrationStartOffset: clip.narrationStartOffset || 0, trimEnd: clip.trimEnd }
                 );
                 clip.videoUrl = videoUrl;
                 clip.previewUrl = videoUrl;

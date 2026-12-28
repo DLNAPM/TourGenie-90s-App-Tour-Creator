@@ -23,7 +23,8 @@ import {
   Layers,
   Wand2,
   Scissors,
-  RotateCcw
+  RotateCcw,
+  ImagePlus
 } from 'lucide-react';
 import { pcmBase64ToWavBlob, getAudioBase64Duration } from '../services/screenStudioEngine';
 import { cleanNarrationText, getEffectiveSceneDuration } from '../types';
@@ -47,6 +48,10 @@ export interface SceneMatchItem {
   narrationStartOffset?: number;
   // Choice where scene video ends (seconds) to trim trailing dead space
   trimEnd?: number;
+  // Optional index into project screenshots array
+  screenshotIndex?: number;
+  // Flag set when user replaces the scene's image with an uploaded file
+  isImageReplaced?: boolean;
 }
 
 interface SceneScriptMatcherModalProps {
@@ -81,9 +86,19 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
   const [previewVideoIdx, setPreviewVideoIdx] = useState<number | null>(null);
   const [videoCurrentTimes, setVideoCurrentTimes] = useState<Record<number, number>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const [originalMediaMap, setOriginalMediaMap] = useState<Record<string, {
+    previewUrl: string;
+    screenshotUrl?: string;
+    rawScreenshot?: string;
+    videoUrl?: string;
+    file?: File;
+  }>>({});
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const videoRefs = useRef<Record<number, HTMLVideoElement | null>>({});
+  const imageUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const replacingSceneIdxRef = useRef<number | null>(null);
 
   const round1 = (n: number) => Math.round(n * 10) / 10;
 
@@ -140,6 +155,9 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
         };
       }));
       setVideoCurrentTimes({});
+      setOriginalMediaMap({});
+      setDragOverIdx(null);
+      setPreviewVideoIdx(null);
       setErrorMessage(null);
     }
   }, [isOpen, initialScenes]);
@@ -231,6 +249,115 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
       video.currentTime = seekTo;
       video.play().catch(() => {});
     } catch {}
+  };
+
+  // --- Replace Scene Image from Device ---
+  const triggerReplaceSceneImage = (idx: number) => {
+    if (isStitching) return;
+    replacingSceneIdxRef.current = idx;
+    if (imageUploadInputRef.current) {
+      imageUploadInputRef.current.value = '';
+      imageUploadInputRef.current.click();
+    }
+  };
+
+  const applyReplacementImageFile = (idx: number, file: File) => {
+    if (!file.type.startsWith('image/')) {
+      setErrorMessage('Please select a valid image file (PNG, JPG, WebP, or GIF).');
+      return;
+    }
+    const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
+    if (file.size > MAX_IMAGE_BYTES) {
+      setErrorMessage('Image file is too large (max 25 MB). Please choose a smaller image.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        setErrorMessage('Could not read the selected image file.');
+        return;
+      }
+
+      setErrorMessage(null);
+      setItems(prev => {
+        const target = prev[idx];
+        if (!target) return prev;
+        const key = target.id || `scene-${idx}`;
+        setOriginalMediaMap(origPrev => {
+          if (origPrev[key]) return origPrev;
+          return {
+            ...origPrev,
+            [key]: {
+              previewUrl: target.previewUrl,
+              screenshotUrl: target.screenshotUrl,
+              rawScreenshot: target.rawScreenshot,
+              videoUrl: target.videoUrl,
+              file: target.file
+            }
+          };
+        });
+
+        return prev.map((it, i) => {
+          if (i !== idx) return it;
+          return {
+            ...it,
+            previewUrl: dataUrl,
+            screenshotUrl: dataUrl,
+            rawScreenshot: dataUrl,
+            videoUrl: undefined,
+            file,
+            isImageReplaced: true
+          };
+        });
+      });
+
+      if (previewVideoIdx === idx) {
+        setPreviewVideoIdx(null);
+      }
+      setVideoCurrentTimes(prev => {
+        if (!(idx in prev)) return prev;
+        const next = { ...prev };
+        delete next[idx];
+        return next;
+      });
+    };
+    reader.onerror = () => {
+      setErrorMessage('Failed to read the uploaded image file. Please try again.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleImageInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const targetIdx = replacingSceneIdxRef.current;
+    e.target.value = '';
+    if (file && targetIdx !== null && targetIdx >= 0) {
+      applyReplacementImageFile(targetIdx, file);
+    }
+    replacingSceneIdxRef.current = null;
+  };
+
+  const handleRestoreOriginalImage = (idx: number) => {
+    const target = items[idx];
+    if (!target) return;
+    const key = target.id || `scene-${idx}`;
+    const orig = originalMediaMap[key];
+    if (!orig) return;
+
+    setItems(prev => prev.map((it, i) => {
+      if (i !== idx) return it;
+      return {
+        ...it,
+        previewUrl: orig.previewUrl,
+        screenshotUrl: orig.screenshotUrl,
+        rawScreenshot: orig.rawScreenshot,
+        videoUrl: orig.videoUrl,
+        file: orig.file,
+        isImageReplaced: false
+      };
+    }));
   };
 
   const activeVoiceoverCount = items.filter(it => it.useVoiceover !== false).length;
@@ -665,13 +792,23 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
           </div>
         )}
 
+        {/* Hidden file input for per-scene image replacement */}
+        <input
+          ref={imageUploadInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleImageInputChange}
+          className="hidden"
+          aria-hidden="true"
+        />
+
         {/* Scene List Body */}
         <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-4">
           <div className="bg-slate-800/40 border border-slate-800 rounded-2xl p-3.5 flex items-center justify-between text-xs text-slate-300">
             <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-indigo-400" />
+              <Layers className="w-4 h-4 text-indigo-400 shrink-0" />
               <span>
-                <strong>Tip:</strong> If visual scenes were captured or uploaded out of order, use the <strong>↑ Move Earlier</strong> / <strong>↓ Move Later</strong> buttons. To reassign which narration plays on each visual, use the <strong>Match Script</strong> dropdown or edit the script directly.
+                <strong>Tip:</strong> Reorder scenes with <strong>↑ / ↓</strong>, click <strong>Replace Image</strong> (or drag & drop an image onto any scene preview) to swap its visual from your device, or use <strong>Swap with</strong> to match narration scripts.
               </span>
             </div>
           </div>
@@ -730,8 +867,33 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                       </div>
                     </div>
 
-                    {/* Visual Media Container */}
-                    <div className="relative aspect-video rounded-xl overflow-hidden bg-slate-950 border border-slate-700/60 shadow-inner group">
+                    {/* Visual Media Container (also supports drag-and-drop image replacement) */}
+                    <div
+                      onDragOver={(e) => {
+                        if (isStitching) return;
+                        e.preventDefault();
+                        if (dragOverIdx !== idx) setDragOverIdx(idx);
+                      }}
+                      onDragLeave={() => {
+                        if (dragOverIdx === idx) setDragOverIdx(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverIdx(null);
+                        if (isStitching) return;
+                        const droppedFile = e.dataTransfer.files?.[0];
+                        if (droppedFile) {
+                          applyReplacementImageFile(idx, droppedFile);
+                        }
+                      }}
+                      className={`relative aspect-video rounded-xl overflow-hidden bg-slate-950 border shadow-inner group transition-all ${
+                        dragOverIdx === idx
+                          ? 'border-indigo-400 ring-2 ring-indigo-500/60'
+                          : item.isImageReplaced
+                            ? 'border-emerald-500/60'
+                            : 'border-slate-700/60'
+                      }`}
+                    >
                       {isVideo ? (
                         <video 
                           ref={(el) => { videoRefs.current[idx] = el; }}
@@ -762,12 +924,17 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                             }
                           }}
                         />
-                      ) : (
+                      ) : item.previewUrl ? (
                         <img 
                           src={item.previewUrl} 
                           alt={item.title || `Scene ${idx + 1}`} 
                           className="w-full h-full object-contain" 
                         />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 gap-1.5 text-xs">
+                          <ImagePlus className="w-6 h-6" />
+                          <span>No image selected</span>
+                        </div>
                       )}
                       
                       <div className="absolute top-2 left-2 bg-black/75 backdrop-blur-sm px-2 py-0.5 rounded text-[11px] font-mono tabular-nums font-bold text-white flex items-center gap-1.5">
@@ -778,6 +945,20 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                         )}
                       </div>
 
+                      {item.isImageReplaced && (
+                        <div className="absolute top-2 right-2 bg-emerald-600/90 backdrop-blur-sm px-2 py-0.5 rounded text-[10px] font-bold text-white flex items-center gap-1 shadow">
+                          <Check className="w-3 h-3" />
+                          <span>Replaced</span>
+                        </div>
+                      )}
+
+                      {dragOverIdx === idx && (
+                        <div className="absolute inset-0 bg-indigo-950/80 backdrop-blur-xs flex flex-col items-center justify-center text-indigo-200 text-xs font-bold gap-1.5 pointer-events-none">
+                          <ImagePlus className="w-6 h-6 text-indigo-400" />
+                          <span>Drop image to replace Scene {idx + 1}</span>
+                        </div>
+                      )}
+
                       {isVideo && previewVideoIdx !== idx && (
                         <button
                           onClick={() => setPreviewVideoIdx(idx)}
@@ -785,6 +966,32 @@ export const SceneScriptMatcherModal: React.FC<SceneScriptMatcherModalProps> = (
                           title="Preview video"
                         >
                           <Play className="w-4 h-4 fill-white ml-0.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Replace Scene Image Action Row */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => triggerReplaceSceneImage(idx)}
+                        disabled={isStitching}
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-[11px] font-semibold text-indigo-200 flex items-center justify-center gap-1.5 transition whitespace-nowrap disabled:opacity-40"
+                        title="Upload an image from your device to replace this scene's visual"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>{item.isImageReplaced ? 'Change Image' : 'Replace Image'}</span>
+                      </button>
+                      {item.isImageReplaced && originalMediaMap[item.id || `scene-${idx}`] && (
+                        <button
+                          type="button"
+                          onClick={() => handleRestoreOriginalImage(idx)}
+                          disabled={isStitching}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-300 flex items-center justify-center gap-1 transition whitespace-nowrap disabled:opacity-40"
+                          title="Restore original scene visual"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Restore</span>
                         </button>
                       )}
                     </div>
